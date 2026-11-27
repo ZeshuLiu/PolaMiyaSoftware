@@ -38,9 +38,9 @@
 #define PIN_ESP_TXD0         GPIO_NUM_43
 #define PIN_ESP_RXD0         GPIO_NUM_44
 
-/* UART1: U9 connector. TX passes through R49. */
-#define PIN_ESP_TXD1         GPIO_NUM_4
-#define PIN_ESP_RXD1         GPIO_NUM_5
+/* UART1: U9.3 is TX; U9.2 connects to RX through R49. */
+#define PIN_ESP_TXD1         GPIO_NUM_5
+#define PIN_ESP_RXD1         GPIO_NUM_4
 
 /* UART2: U15 connector. TX passes through R48. */
 #define PIN_ESP_TXD2         GPIO_NUM_18

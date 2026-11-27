@@ -174,6 +174,22 @@ static void handle_keys(hc165_key_events_t keys)
     }
 }
 
+static viewfinder_mode_t viewfinder_mode(unsigned page, unsigned home_func)
+{
+    static const viewfinder_mode_t home_modes[UI_HOME_FUNC_COUNT] = {
+        [UI_HOME_FUNC_SETTINGS] = VIEWFINDER_MODE_SETTINGS,
+        [UI_HOME_FUNC_FOCUS] = VIEWFINDER_MODE_FOCUS,
+        [UI_HOME_FUNC_EJECT] = VIEWFINDER_MODE_EJECT,
+        [UI_HOME_FUNC_INFO] = VIEWFINDER_MODE_INFO,
+    };
+    switch (page) {
+    case UI_HOME: return home_modes[home_func];
+    case UI_INFO: return VIEWFINDER_MODE_INFO;
+    case UI_EJECT: return VIEWFINDER_MODE_EJECT;
+    default: return VIEWFINDER_MODE_SETTINGS;
+    }
+}
+
 static void ui_task(void *argument)
 {
     (void)argument;
@@ -200,6 +216,10 @@ static void ui_task(void *argument)
         bool position_infinity = false;
         const bool position_valid = focus.state == FOCUS_DISTANCE_READY &&
             focus_distance_from_raw(focus_snapshot.position, &position_mm, &position_infinity);
+        if (sample.link == RANGE_LINK_VIEWFINDER) {
+            sdm50_report_viewfinder(position_valid, position_mm, position_infinity,
+                                    viewfinder_mode(ui.page, ui.home_func));
+        }
         if (ble_remote_update(&sample, &focus, position_valid, position_mm, position_infinity,
                               !ui.focus_editing && !ui.motor_running && !ui.eject_pending)) {
             ui.focus_auto = false;

@@ -93,8 +93,9 @@ static void ParseByte(uint8_t byte)
 
         if (frame[0] == RANGE_HEADER) {
             start_confirmed = true;
-            PublishDistance((uint16_t)frame[1] | ((uint16_t)frame[2] << 8));
-            ControllerLink_ForwardLegacyRange(frame);
+            const uint16_t distance_mm = (uint16_t)frame[1] | ((uint16_t)frame[2] << 8);
+            PublishDistance(distance_mm);
+            ControllerLink_ReportRange(distance_mm);
         } else if (frame[1] == 0x8aU && frame[2] == 2U &&
                    frame[3] == 2U && frame[4] == 0U) {
             start_confirmed = true;

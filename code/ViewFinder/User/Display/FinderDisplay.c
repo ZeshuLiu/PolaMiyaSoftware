@@ -1,7 +1,13 @@
 #include "FinderDisplay.h"
+#include "FinderIcons.h"
 
+#include <math.h>
+#include <stdio.h>
 #include <string.h>
 
+#include "Communication/ControllerLink.h"
+#include "Drivers/LSM6DS3TRC/lsm6ds3trc.h"
+#include "Drivers/OPT4001/opt4001.h"
 #include "Events/AppEvents.h"
 #include "Drivers/SDM50/sdm50.h"
 #include "Drivers/ST7735/st7735.h"
@@ -27,18 +33,58 @@
 #define COLOR_WHITE      0xf7beU
 #define COLOR_GREEN      0x8ff4U
 #define COLOR_DIM        0x9d53U
+#define COLOR_TICK       0x532bU
+#define COLOR_AMBER      0xfdebU
 #define BACKLIGHT_START  20U
 
-#define ACT_X            79U
+#define ACT_X            67U
+#define ACT_CENTER_X     85U
+#define FOCUS_X          0U
+#define FOCUS_CENTER_X   43U
+#define FOCUS_CELLS      11U
 #define ACT_Y            10U
 #define DISTANCE_CELLS   6U
-#define EXPOSURE_CELLS   10U
+#define EXPOSURE_CELLS   11U
+#define EXPOSURE_TEXT_X  ((ST7735_WIDTH - EXPOSURE_CELLS * CHAR_WIDTH) / 2U)
+#define EXPOSURE_TEXT_Y  117U
+#define EXPOSURE_UNKNOWN "EV100 --.-"
+#define EXPOSURE_STALE_MS (3U * OPT4001_CONVERSION_MS)
 #define CHAR_WIDTH       6U
 #define CHAR_HEIGHT      7U
 #define ACT_PERIOD       25U
 #define MAP_PERIOD       100U
 #define LCD_TIMEOUT_MS 100U
 #define STALE_POLLS      (MAP_PERIOD / ACT_PERIOD)
+
+#define LEVEL_WIDTH      49U
+#define LEVEL_LEFT       ((MAP_PIXELS - LEVEL_WIDTH) / 2U)
+#define LEVEL_TOP        55U
+#define LEVEL_HEIGHT     32U
+#define LEVEL_ZERO_Y     16U
+#define LEVEL_HALF_LINE  17
+#define LEVEL_MAX_PITCH  7.0f
+#define LEVEL_PITCH_SCALE 34.3775f /* 0.6 pixels per degree. */
+#define LEVEL_MAX_ROLL   0.384f /* 22 degrees, keeps both ends inside the overlay. */
+#define LEVEL_TOLERANCE  0.0174533f /* 1 degree. */
+#define LEVEL_STALE_MS   150U
+
+typedef struct {
+    int8_t pitch_pixels;
+    int8_t roll_rise;
+    uint16_t color; /* Black means the IMU reading is unavailable. */
+} finder_level_t;
+
+static const uint8_t (*const mode_icons[FINDER_MODE_INFO + 1])[FINDER_ICON_ROW_BYTES] = {
+    [FINDER_MODE_SETTINGS] = finder_settings_icon,
+    [FINDER_MODE_EJECT] = finder_eject_icon,
+    [FINDER_MODE_INFO] = finder_info_icon,
+};
+
+/* RGB565 coverage ramp from black to the main controller's active icon green. */
+static const uint16_t icon_colors[16] = {
+    0x0000U, 0x0881U, 0x1103U, 0x1984U, 0x2205U, 0x2a87U, 0x3308U, 0x3b89U,
+    0x442bU, 0x4cacU, 0x552dU, 0x5dafU, 0x6630U, 0x6eb1U, 0x7733U, 0x7fb4U,
+};
 
 /* 5x7 glyphs in a six-pixel cell, matching the finder preview. */
 static const uint8_t glyphs['m' - ' ' + 1][CHAR_HEIGHT] = {
@@ -72,6 +118,7 @@ volatile uint16_t finder_distance_mm[FINDER_DISTANCE_MAP_SIZE][FINDER_DISTANCE_M
 /* DMA sends one strip while the main loop fills the other. */
 static uint8_t draw_pixels[2][MAP_PIXELS * STRIP_HEIGHT * 2U];
 static unsigned next_map_row = MAP_CELLS;
+static finder_mode_t map_mode = FINDER_MODE_FOCUS;
 static bool map_strip_prepared;
 static bool write_active;
 static bool write_completed;
@@ -83,8 +130,22 @@ _Static_assert(MAP_PIXELS <= FRAME_WIDTH - 2U && MAP_PIXELS <= FRAME_HEIGHT - 2U
                "The distance map must fit inside the finder frame");
 _Static_assert(MAP_PIXELS * STRIP_HEIGHT >= ST7735_WIDTH * CHAR_HEIGHT,
                "The strip buffer must fit a screen-wide text row");
+_Static_assert(FINDER_ICON_SIZE <= MAP_PIXELS, "The icon must fit inside the finder frame");
+_Static_assert(FOCUS_X + FOCUS_CELLS * CHAR_WIDTH <= ACT_X,
+               "The distance fields must not overlap");
+_Static_assert(LEVEL_TOP + LEVEL_HEIGHT <= MAP_PIXELS, "The level must fit inside the map");
+_Static_assert(LEVEL_WIDTH * LEVEL_HEIGHT <= MAP_PIXELS * STRIP_HEIGHT,
+               "The level update must fit in one strip buffer");
 static char displayed_actual[DISTANCE_CELLS + 1U];
+static uint32_t displayed_focus_mm;
+static uint64_t displayed_microlux;
 static uint8_t polls_without_sample;
+static uint32_t level_sequence;
+static bool gravity_valid;
+static float gravity[3];
+static finder_level_t latest_level;
+/* Fixed for an entire map draw, or updated by a standalone level draw. */
+static finder_level_t drawn_level;
 
 static inline void StoreWirePixel(uint8_t *line, unsigned x, uint16_t color)
 {
@@ -93,7 +154,7 @@ static inline void StoreWirePixel(uint8_t *line, unsigned x, uint16_t color)
 }
 
 static bool BeginText(uint8_t x, uint8_t y, const char *text, uint8_t cells,
-                     uint16_t color)
+                      uint8_t center_x, uint16_t color)
 {
     if (x >= ST7735_WIDTH || y > ST7735_HEIGHT - CHAR_HEIGHT) {
         return false;
@@ -107,15 +168,27 @@ static bool BeginText(uint8_t x, uint8_t y, const char *text, uint8_t cells,
     }
 
     const uint16_t width = cells * CHAR_WIDTH;
+    size_t length = strlen(text);
+    if (length > cells) {
+        length = cells;
+    }
+    /* Keep the preferred center for short values, shift long ones inside their field. */
+    const int text_width = (int)(length * CHAR_WIDTH);
+    int start = center_x - x - (text_width - 1) / 2;
+    if (start < 0) {
+        start = 0;
+    } else if (start > width - text_width) {
+        start = width - text_width;
+    }
     uint8_t *pixels = draw_pixels[0];
     memset(pixels, 0, width * CHAR_HEIGHT * 2U);
 
-    for (uint8_t i = 0; i < cells && text[i] != '\0'; ++i) {
+    for (size_t i = 0; i < length; ++i) {
         const uint8_t *glyph = glyphs[(uint8_t)text[i] - ' '];
         for (uint8_t row = 0; row < CHAR_HEIGHT; ++row) {
             for (uint8_t col = 0; col < CHAR_WIDTH - 1U; ++col) {
                 if ((glyph[row] & (0x10U >> col)) != 0U) {
-                    StoreWirePixel(pixels, row * width + i * CHAR_WIDTH + col, color);
+                    StoreWirePixel(pixels, row * width + (unsigned)start + i * CHAR_WIDTH + col, color);
                 }
             }
         }
@@ -124,9 +197,9 @@ static bool BeginText(uint8_t x, uint8_t y, const char *text, uint8_t cells,
 }
 
 static void DrawStartupText(uint8_t x, uint8_t y, const char *text, uint8_t cells,
-                            uint16_t color)
+                            uint8_t center_x, uint16_t color)
 {
-    if (BeginText(x, y, text, cells, color)) {
+    if (BeginText(x, y, text, cells, center_x, color)) {
         ST7735_WaitForWriteRect();
     }
 }
@@ -134,11 +207,108 @@ static void DrawStartupText(uint8_t x, uint8_t y, const char *text, uint8_t cell
 static bool DrawActual(const char *text)
 {
     if (strcmp(displayed_actual, text) == 0 ||
-        !BeginText(ACT_X, ACT_Y, text, DISTANCE_CELLS, COLOR_WHITE)) {
+        !BeginText(ACT_X, ACT_Y, text, DISTANCE_CELLS, ACT_CENTER_X, COLOR_WHITE)) {
         return false;
     }
     memcpy(displayed_actual, text, strlen(text) + 1U);
     return true;
+}
+
+static bool UpdateFocus(void)
+{
+    const uint32_t mm = ControllerLink_FocusDistance();
+    if (mm == displayed_focus_mm) return false;
+
+    const char *text = "--.--m";
+    char finite[FOCUS_CELLS + 1U];
+    if (mm == UINT32_MAX) {
+        text = "INF";
+    } else if (mm != 0) {
+        const uint32_t hundredths = mm / 10U + (mm % 10U >= 5U);
+        snprintf(finite, sizeof(finite), "%lu.%02um", (unsigned long)(hundredths / 100U),
+                 (unsigned)(hundredths % 100U));
+        text = finite;
+    }
+    if (!BeginText(FOCUS_X, ACT_Y, text, FOCUS_CELLS, FOCUS_CENTER_X, COLOR_WHITE)) {
+        return false;
+    }
+    displayed_focus_mm = mm;
+    return true;
+}
+
+static bool UpdateExposure(uint32_t now)
+{
+    OPT4001_Sample sample;
+    const uint64_t microlux = OPT4001_GetLatest(&sample) &&
+        now - sample.timestamp_ms < EXPOSURE_STALE_MS ? sample.microlux : 0;
+    if (microlux == displayed_microlux) {
+        return false;
+    }
+
+    const char *text = EXPOSURE_UNKNOWN;
+    char value[EXPOSURE_CELLS + 1U];
+    if (microlux != 0U) {
+        /* Flat incident-meter convention: C = 250 at ISO 100. */
+        const int tenths = (int)lroundf(10.0f * log2f((float)microlux / 2500000.0f));
+        const unsigned magnitude = (unsigned)(tenths < 0 ? -tenths : tenths);
+        snprintf(value, sizeof(value), "EV100 %s%u.%u", tenths < 0 ? "-" : "",
+                 magnitude / 10U, magnitude % 10U);
+        text = value;
+    }
+    if (!BeginText(EXPOSURE_TEXT_X, EXPOSURE_TEXT_Y, text, EXPOSURE_CELLS,
+                   ST7735_WIDTH / 2U, COLOR_WHITE)) {
+        return false;
+    }
+    displayed_microlux = microlux;
+    return true;
+}
+
+static void UpdateLevel(uint32_t now)
+{
+    LSM6DS3TRC_Sample sample;
+    if (!LSM6DS3TRC_GetLatest(&sample)) {
+        return;
+    }
+    if (now - sample.timestamp_ms >= LEVEL_STALE_MS) {
+        gravity_valid = false;
+        latest_level.color = COLOR_BLACK;
+        return;
+    }
+    if (level_sequence == sample.sequence) {
+        return;
+    }
+    level_sequence = sample.sequence;
+
+    /* Filter the acceleration vector before converting it to angles. */
+    for (unsigned axis = 0; axis < 3U; ++axis) {
+        const float raw = sample.accel_raw[axis];
+        if (gravity_valid) {
+            gravity[axis] += 0.25f * (raw - gravity[axis]);
+        } else {
+            gravity[axis] = raw;
+        }
+    }
+    gravity_valid = true;
+    const float x = gravity[0], y = gravity[1], z = gravity[2];
+    const float lateral_sq = x * x + y * y;
+    const float min_gravity = 250000.0f / LSM6DS3TRC_ACCEL_UG_PER_LSB;
+    if (lateral_sq + z * z < min_gravity * min_gravity) {
+        latest_level.color = COLOR_BLACK;
+        return;
+    }
+
+    /* +Z forward, +Y down, +X right. Positive angles mean nose up/right side down. */
+    const float pitch = atan2f(z, sqrtf(lateral_sq));
+    /* The transverse projection is too small to infer roll near vertical. */
+    const float roll = lateral_sq >= min_gravity * min_gravity ? atan2f(-x, -y) : 0.0f;
+    const float pitch_pixels = fminf(LEVEL_MAX_PITCH, fmaxf(-LEVEL_MAX_PITCH, pitch * LEVEL_PITCH_SCALE));
+    const float clipped_roll = fminf(LEVEL_MAX_ROLL, fmaxf(-LEVEL_MAX_ROLL, roll));
+    latest_level = (finder_level_t){
+        .pitch_pixels = (int8_t)lroundf(pitch_pixels),
+        .roll_rise = (int8_t)lroundf(LEVEL_HALF_LINE * tanf(clipped_roll)),
+        .color = fabsf(pitch) <= LEVEL_TOLERANCE && fabsf(roll) <= LEVEL_TOLERANCE
+                 ? COLOR_GREEN : COLOR_AMBER,
+    };
 }
 
 static void DrawFrame(void)
@@ -191,6 +361,60 @@ static void OverlayReticle(uint8_t *line, unsigned map_y)
     }
 }
 
+static void OverlayLevel(uint8_t *line, unsigned y, finder_level_t level)
+{
+    if (level.color == COLOR_BLACK) {
+        return;
+    }
+    if (y == LEVEL_ZERO_Y) {
+        for (unsigned i = 0; i < 6U; ++i) {
+            StoreWirePixel(line, i, COLOR_DIM);
+            StoreWirePixel(line, LEVEL_WIDTH - 1U - i, COLOR_DIM);
+        }
+    } else if (y == LEVEL_ZERO_Y - 7U || y == LEVEL_ZERO_Y + 7U) {
+        for (unsigned i = 0; i < 3U; ++i) {
+            StoreWirePixel(line, i, COLOR_TICK);
+            StoreWirePixel(line, LEVEL_WIDTH - 1U - i, COLOR_TICK);
+        }
+    }
+
+    const int center_y = (int)LEVEL_ZERO_Y + level.pitch_pixels;
+    for (int x = -LEVEL_HALF_LINE; x <= LEVEL_HALF_LINE; ++x) {
+        const int rise = x * level.roll_rise;
+        const int nearest = rise + (rise >= 0 ? LEVEL_HALF_LINE / 2 : -LEVEL_HALF_LINE / 2);
+        const int line_y = center_y - nearest / LEVEL_HALF_LINE;
+        if ((int)y == line_y || (int)y == line_y + 1) {
+            StoreWirePixel(line, (unsigned)(x + (int)LEVEL_WIDTH / 2), level.color);
+        }
+    }
+}
+
+static bool BeginLevelWrite(void)
+{
+    if (latest_level.color == drawn_level.color &&
+        latest_level.pitch_pixels == drawn_level.pitch_pixels &&
+        latest_level.roll_rise == drawn_level.roll_rise) {
+        return false;
+    }
+
+    uint8_t *pixels = draw_pixels[0];
+    for (unsigned y = 0; y < LEVEL_HEIGHT; ++y) {
+        uint8_t *line = pixels + y * LEVEL_WIDTH * 2U;
+        const volatile uint16_t *row = finder_distance_mm[MAP_FIRST_CELL + (LEVEL_TOP + y) / CELL_PIXELS];
+        for (unsigned x = 0; x < LEVEL_WIDTH; ++x) {
+            const uint16_t distance = row[MAP_FIRST_CELL + (LEVEL_LEFT + x) / CELL_PIXELS];
+            StoreWirePixel(line, x, DistanceColor(distance));
+        }
+        OverlayLevel(line, y, latest_level);
+    }
+    if (!ST7735_BeginWriteRect(MAP_LEFT + LEVEL_LEFT, MAP_TOP + LEVEL_TOP,
+                              LEVEL_WIDTH, LEVEL_HEIGHT, pixels)) {
+        return false;
+    }
+    drawn_level = latest_level;
+    return true;
+}
+
 static unsigned MapStripRows(unsigned first)
 {
     const unsigned remaining = MAP_CELLS - first;
@@ -202,11 +426,38 @@ static uint8_t *MapStripBuffer(unsigned first)
     return draw_pixels[(first / STRIP_CELL_ROWS) % 2U];
 }
 
+static void PrepareIconStrip(unsigned first, unsigned rows, uint8_t *pixels,
+                             const uint8_t icon[][FINDER_ICON_ROW_BYTES])
+{
+    const unsigned line_bytes = MAP_PIXELS * 2U;
+    const unsigned icon_origin = (MAP_PIXELS - FINDER_ICON_SIZE) / 2U;
+    const unsigned strip_top = first * CELL_PIXELS;
+    memset(pixels, 0, rows * CELL_PIXELS * line_bytes);
+
+    for (unsigned y = 0; y < rows * CELL_PIXELS; ++y) {
+        const unsigned map_y = strip_top + y;
+        if (map_y < icon_origin || map_y >= icon_origin + FINDER_ICON_SIZE) {
+            continue;
+        }
+        const uint8_t *mask = icon[map_y - icon_origin];
+        uint8_t *line = pixels + y * line_bytes;
+        for (unsigned x = 0; x < FINDER_ICON_SIZE; ++x) {
+            const unsigned shift = (x % 2U == 0U) ? 4U : 0U;
+            const unsigned alpha = (mask[x / 2U] >> shift) & 0xfU;
+            StoreWirePixel(line, icon_origin + x, icon_colors[alpha]);
+        }
+    }
+}
+
 static void PrepareMapStrip(unsigned first)
 {
     const unsigned line_bytes = MAP_PIXELS * 2U;
     const unsigned rows = MapStripRows(first);
     uint8_t *pixels = MapStripBuffer(first);
+    if (map_mode != FINDER_MODE_FOCUS) {
+        PrepareIconStrip(first, rows, pixels, mode_icons[map_mode]);
+        return;
+    }
 
     for (unsigned row = 0; row < rows; ++row) {
         uint8_t *line = pixels + row * CELL_PIXELS * line_bytes;
@@ -221,7 +472,12 @@ static void PrepareMapStrip(unsigned first)
             memcpy(line + dy * line_bytes, line, line_bytes);
         }
         for (unsigned dy = 0; dy < CELL_PIXELS; ++dy) {
-            OverlayReticle(line + dy * line_bytes, (first + row) * CELL_PIXELS + dy);
+            const unsigned map_y = (first + row) * CELL_PIXELS + dy;
+            uint8_t *map_line = line + dy * line_bytes;
+            OverlayReticle(map_line, map_y);
+            if (map_y >= LEVEL_TOP && map_y < LEVEL_TOP + LEVEL_HEIGHT) {
+                OverlayLevel(map_line + LEVEL_LEFT * 2U, map_y - LEVEL_TOP, drawn_level);
+            }
         }
     }
 }
@@ -260,13 +516,14 @@ void FinderDisplay_Init(void)
             ST7735_WaitForWriteRect();
         }
     }
-    DrawStartupText(7, 1, "FOC", 3, COLOR_DIM);
-    DrawStartupText(7, 10, "--.--m", DISTANCE_CELLS, COLOR_WHITE);
-    DrawStartupText(ACT_X, 1, "ACT", 3, COLOR_DIM);
+    DrawStartupText(FOCUS_X, 1, "FOC", FOCUS_CELLS, FOCUS_CENTER_X, COLOR_DIM);
+    DrawStartupText(FOCUS_X, ACT_Y, "--.--m", FOCUS_CELLS, FOCUS_CENTER_X, COLOR_WHITE);
+    DrawStartupText(ACT_X, 1, "ACT", DISTANCE_CELLS, ACT_CENTER_X, COLOR_DIM);
     if (DrawActual("--.--m")) {
         ST7735_WaitForWriteRect();
     }
-    DrawStartupText(34, 117, "EV100 --.-", EXPOSURE_CELLS, COLOR_WHITE);
+    DrawStartupText(EXPOSURE_TEXT_X, EXPOSURE_TEXT_Y, EXPOSURE_UNKNOWN,
+                    EXPOSURE_CELLS, ST7735_WIDTH / 2U, COLOR_WHITE);
     ST7735_SetBacklight(BACKLIGHT_START);
 }
 
@@ -315,6 +572,9 @@ static void TrackWrite(uint32_t now)
 
 void FinderDisplay_Service(uint32_t events, uint32_t now)
 {
+    if ((events & (APP_IMU_DONE | APP_TICK)) != 0U) {
+        UpdateLevel(now);
+    }
     if ((events & (APP_LCD_DONE | APP_TICK)) == 0U) {
         return;
     }
@@ -341,9 +601,27 @@ void FinderDisplay_Service(uint32_t events, uint32_t now)
             TrackWrite(now);
             return;
         }
-        if (!DisplayPeriodElapsed(now, &last_map_tick, MAP_PERIOD)) {
+        if (UpdateFocus() || UpdateExposure(now)) {
+            TrackWrite(now);
             return;
         }
+        /* Keep one mode for a complete frame, even if USART receives another mid-draw. */
+        const finder_mode_t mode = ControllerLink_DisplayMode();
+        if (mode == map_mode) {
+            if (mode != FINDER_MODE_FOCUS) {
+                return;
+            }
+            if (!DisplayPeriodElapsed(now, &last_map_tick, MAP_PERIOD)) {
+                if (BeginLevelWrite()) {
+                    TrackWrite(now);
+                }
+                return;
+            }
+        } else {
+            map_mode = mode;
+            last_map_tick = now;
+        }
+        drawn_level = latest_level;
         next_map_row = 0;
         PrepareMapStrip(next_map_row);
         map_strip_prepared = true;

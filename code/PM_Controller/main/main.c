@@ -43,6 +43,11 @@ static void log_distance(void)
         return;
     }
 
+    if (sample.link == RANGE_LINK_INCOMPATIBLE) {
+        ESP_LOGW(TAG, "Unsupported ViewFinder protocol version 0x%02x",
+                 (unsigned)sample.finder_version);
+        return;
+    }
     switch (sample.status) {
     case SDM50_VALID:
         ESP_LOGI(TAG, "SDM50 distance: %u mm", (unsigned)sample.distance_mm);
@@ -153,6 +158,15 @@ void app_main(void)
         ESP_LOGI(TAG, "sdm50_start begin");
         range_result = sdm50_start();
         ESP_LOGI(TAG, "sdm50_start returned: %s", esp_err_to_name(range_result));
+        if (range_result == ESP_OK) {
+            sdm50_sample_t sample;
+            sdm50_get_sample(&sample);
+            if (sample.link == RANGE_LINK_VIEWFINDER) {
+                ESP_LOGI(TAG, "ViewFinder connected, protocol 0x%02x", (unsigned)sample.finder_version);
+            } else {
+                ESP_LOGI(TAG, "SDM50 connected directly");
+            }
+        }
     }
     if (range_result != ESP_OK) {
         ESP_LOGW(TAG, "SDM50 initialization/start failed: %s",

@@ -22,8 +22,8 @@
 /* Initial 128x128 panel defaults. Calibrate these against the installed module. */
 #define PANEL_COLUMN_OFFSET 2U
 #define PANEL_ROW_OFFSET    3U
-#define PANEL_MADCTL        0xc8U /* MX | MY | BGR */
-#define PANEL_INVERT_COLORS false
+#define PANEL_MADCTL        0x88U /* MY | BGR; horizontally mirrored */
+#define PANEL_INVERT_COLORS true
 
 #define BACKLIGHT_PWM_HZ    2000U
 #define BACKLIGHT_STEPS     100U

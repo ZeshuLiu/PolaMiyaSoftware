@@ -312,6 +312,7 @@ void LSM6DS3TRC_Service(uint32_t events, uint32_t now)
             latest_sample.accel_raw[axis] = ReadAxis(&spi_rx[6U + axis * 2U]);
         }
         ++latest_sample.sequence;
+        latest_sample.timestamp_ms = now;
         sample_valid = true;
         handled_sequence = requested_sequence;
     }

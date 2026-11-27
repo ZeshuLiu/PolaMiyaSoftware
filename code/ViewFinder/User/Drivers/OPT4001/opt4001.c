@@ -17,16 +17,20 @@
 #define INT_EACH_CONVERSION   0x0004U
 #define INT_I2C_BURST         0x0001U
 
-#if OPT4001_SAMPLE_RATE_HZ == 5U
-#define CONVERSION_CODE       9U /* 200 ms */
-#elif OPT4001_SAMPLE_RATE_HZ == 10U
-#define CONVERSION_CODE       8U /* 100 ms */
-#elif OPT4001_SAMPLE_RATE_HZ == 20U
-#define CONVERSION_CODE       7U /* 50 ms */
-#elif OPT4001_SAMPLE_RATE_HZ == 40U
-#define CONVERSION_CODE       6U /* 25 ms */
+#if OPT4001_CONVERSION_MS == 800U
+#define CONVERSION_CODE       11U
+#elif OPT4001_CONVERSION_MS == 400U
+#define CONVERSION_CODE       10U
+#elif OPT4001_CONVERSION_MS == 200U
+#define CONVERSION_CODE       9U
+#elif OPT4001_CONVERSION_MS == 100U
+#define CONVERSION_CODE       8U
+#elif OPT4001_CONVERSION_MS == 50U
+#define CONVERSION_CODE       7U
+#elif OPT4001_CONVERSION_MS == 25U
+#define CONVERSION_CODE       6U
 #else
-#error "OPT4001_SAMPLE_RATE_HZ must be 5, 10, 20 or 40"
+#error "OPT4001_CONVERSION_MS must be 25, 50, 100, 200, 400 or 800"
 #endif
 
 #define I2C_CLOCK_HZ          100000U
@@ -37,7 +41,7 @@
 
 static volatile uint32_t ready_sequence;
 static uint32_t handled_sequence;
-static uint32_t latest_millilux;
+static OPT4001_Sample latest_sample;
 static bool sample_valid;
 static bool initialized;
 
@@ -196,7 +200,7 @@ static bool ReadDeviceId(uint8_t id[2])
     return true;
 }
 
-static bool DecodeMillilux(const uint8_t result[4], uint32_t *millilux)
+static bool DecodeMicrolux(const uint8_t result[4], uint64_t *microlux)
 {
     const uint32_t packed = ((uint32_t)result[0] << 24) | ((uint32_t)result[1] << 16) |
                             ((uint32_t)result[2] << 8) | result[3];
@@ -213,8 +217,8 @@ static bool DecodeMillilux(const uint8_t result[4], uint32_t *millilux)
         return false;
     }
 
-    /* SOT-5x3: 0.0004375 lux per scaled count, or 7/16 millilux. */
-    *millilux = ((mantissa << exponent) * 7U + 8U) / 16U;
+    /* SOT-5x3: 437.5 microlux per scaled count. */
+    *microlux = ((uint64_t)(mantissa << exponent) * 875U + 1U) / 2U;
     return true;
 }
 
@@ -366,9 +370,9 @@ void OPT4001_Service(uint32_t events, uint32_t now)
     const ReadPhase phase = read_phase;
     if (phase == READ_DONE) {
         const uint8_t result[4] = {result_bytes[0], result_bytes[1], result_bytes[2], result_bytes[3]};
-        uint32_t millilux;
-        if (DecodeMillilux(result, &millilux)) {
-            latest_millilux = millilux;
+        uint64_t microlux;
+        if (DecodeMicrolux(result, &microlux)) {
+            latest_sample = (OPT4001_Sample){.microlux = microlux, .timestamp_ms = now};
             sample_valid = true;
         }
         read_phase = READ_IDLE;
@@ -401,11 +405,11 @@ void OPT4001_Service(uint32_t events, uint32_t now)
     I2C_GenerateSTART(OPT_I2C, ENABLE);
 }
 
-bool OPT4001_GetLatestMillilux(uint32_t *millilux)
+bool OPT4001_GetLatest(OPT4001_Sample *sample)
 {
-    if (!sample_valid || millilux == NULL) {
+    if (!sample_valid || sample == NULL) {
         return false;
     }
-    *millilux = latest_millilux;
+    *sample = latest_sample;
     return true;
 }

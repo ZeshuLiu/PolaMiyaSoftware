@@ -6,7 +6,7 @@
 
 /* Same output data rate for gyroscope and accelerometer: 26, 52 or 104 Hz. */
 #ifndef LSM6DS3TRC_ODR_HZ
-#define LSM6DS3TRC_ODR_HZ 26U
+#define LSM6DS3TRC_ODR_HZ 52U
 #endif
 
 #define LSM6DS3TRC_GYRO_UDPS_PER_LSB 8750
@@ -16,6 +16,7 @@ typedef struct {
     int16_t gyro_raw[3];  /* XYZ in sensor coordinates, +/-250 degrees/s full scale. */
     int16_t accel_raw[3]; /* XYZ in sensor coordinates, +/-2 g full scale. */
     uint32_t sequence;
+    uint32_t timestamp_ms;
 } LSM6DS3TRC_Sample;
 
 bool LSM6DS3TRC_Init(void);
