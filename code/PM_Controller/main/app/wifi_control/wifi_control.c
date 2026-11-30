@@ -12,11 +12,50 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_intr_alloc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "sdkconfig.h"
+#include "soc/interrupts.h"
+#include "soc/soc_caps.h"
 
+#if SOC_AES_SUPPORT_DMA && CONFIG_MBEDTLS_HARDWARE_AES && CONFIG_MBEDTLS_AES_USE_INTERRUPT && !CONFIG_FREERTOS_UNICORE
+#include "aes/esp_aes.h"
+
+typedef struct {
+    SemaphoreHandle_t done;
+    esp_err_t result;
+} aes_init_t;
+
+static void aes_probe_isr(void *arg)
+{
+    (void)arg;
+}
+
+/* The IDF AES port allocates one global IRQ from the first caller's core.
+ * Preflight on the same pinned task because esp_intr_free() must run there. */
+static void aes_init_on_cpu1(void *arg)
+{
+    aes_init_t *init = arg;
+    intr_handle_t probe = NULL;
+    const int flags = esp_intr_level_to_flags(CONFIG_MBEDTLS_AES_INTERRUPT_LEVEL);
+    init->result = esp_intr_alloc(ETS_AES_INTR_SOURCE, flags | ESP_INTR_FLAG_INTRDISABLED,
+                                 aes_probe_isr, NULL, &probe);
+    if (init->result == ESP_OK) init->result = esp_intr_free(probe);
+    if (init->result == ESP_OK) {
+        esp_aes_context context;
+        esp_aes_init(&context);
+        esp_aes_free(&context);
+    }
+    xSemaphoreGive(init->done);
+    vTaskDelete(NULL);
+}
+#endif
+
+/* Published before the UI or either radio can start. */
+static esp_err_t aes_status = ESP_ERR_INVALID_STATE;
 static bool initialized;
 static atomic_bool enabled, has_network, got_ip, provisioning, command_pending;
 static atomic_int command_error;
@@ -43,6 +82,29 @@ static size_t next_network;
 static unsigned remaining_attempts;
 
 static esp_err_t set_enabled(bool requested);
+
+esp_err_t wifi_control_init_aes(void)
+{
+#if SOC_AES_SUPPORT_DMA && CONFIG_MBEDTLS_HARDWARE_AES && CONFIG_MBEDTLS_AES_USE_INTERRUPT && !CONFIG_FREERTOS_UNICORE
+    aes_status = ESP_ERR_NO_MEM;
+    aes_init_t init = {.done = xSemaphoreCreateBinary(), .result = ESP_FAIL};
+    if (!init.done) return aes_status;
+    if (xTaskCreatePinnedToCore(aes_init_on_cpu1, "aes_init", 3072, &init, 3, NULL, 1) == pdPASS) {
+        xSemaphoreTake(init.done, portMAX_DELAY);
+        aes_status = init.result;
+    }
+    vSemaphoreDelete(init.done);
+    if (aes_status == ESP_OK) ESP_LOGI("wifi", "AES interrupt prepared on CPU1");
+#else
+    aes_status = ESP_OK;
+#endif
+    return aes_status;
+}
+
+esp_err_t wifi_control_aes_status(void)
+{
+    return aes_status;
+}
 
 static esp_err_t connect_saved(size_t index)
 {
@@ -152,6 +214,7 @@ static void on_network_event(void *arg, esp_event_base_t base, int32_t id, void 
 
 static esp_err_t initialize(void)
 {
+    if (aes_status != ESP_OK) return aes_status;
     esp_err_t error;
     if (!nvs_ready) {
         ESP_LOGI("wifi", "start: NVS init");

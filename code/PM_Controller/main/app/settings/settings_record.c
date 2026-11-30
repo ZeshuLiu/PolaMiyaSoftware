@@ -27,6 +27,9 @@ static const parameter_t parameters[] = {
     {SETTINGS_CAL_INF_TOL, offsetof(settings_values_t, cal_inf_tol), FOCUS_CALIBRATION_INFINITY_TOLERANCE_RAW, UINT32_MAX, false},
     {SETTINGS_WIFI_ENABLED, offsetof(settings_values_t, wifi_enabled), 0, 1, false},
     {SETTINGS_BLE_REMOTE_ENABLED, offsetof(settings_values_t, ble_remote_enabled), 0, 1, false},
+    {SETTINGS_CAL_MODEL, offsetof(settings_values_t, cal_model), FOCUS_MODEL_RECIPROCAL, FOCUS_MODEL_CUBIC, false},
+    {SETTINGS_CAL_C2, offsetof(settings_values_t, cal_c2), 0, UINT64_MAX, false},
+    {SETTINGS_CAL_C3, offsetof(settings_values_t, cal_c3), 0, UINT64_MAX, false},
 };
 #define PARAMETER_COUNT (sizeof(parameters) / sizeof(parameters[0]))
 #define ENTRY_BYTES 12U /* ID: u16, length: u16, value: u64; all little-endian. */
@@ -67,16 +70,36 @@ static int find_parameter(settings_key_t key)
     return -1;
 }
 
-static void calibration_defaults(settings_values_t *values)
+void settings_calibration_from_values(const settings_values_t *values, focus_calibration_t *cal)
 {
-    const double offset = FOCUS_CALIBRATION_OFFSET_RAW, a = FOCUS_CALIBRATION_A_RAW_M, b = FOCUS_CALIBRATION_B_M;
+    cal->model = (focus_model_t)values->cal_model;
+    memcpy(&cal->offset_raw, &values->cal_offset, sizeof(double));
+    memcpy(&cal->a_raw_m, &values->cal_a, sizeof(double));
+    memcpy(&cal->b_m, &values->cal_b, sizeof(double));
+    memcpy(&cal->c2_raw_m2, &values->cal_c2, sizeof(double));
+    memcpy(&cal->c3_raw_m3, &values->cal_c3, sizeof(double));
+    cal->min_distance_mm = (uint32_t)values->cal_min_mm;
+    cal->infinity_tolerance_raw = (uint32_t)values->cal_inf_tol;
+}
+
+void settings_calibration_to_values(settings_values_t *values, const focus_calibration_t *cal)
+{
     _Static_assert(sizeof(double) == sizeof(uint64_t) && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024,
                    "Calibration requires IEEE-754 binary64");
-    memcpy(&values->cal_offset, &offset, sizeof(offset));
-    memcpy(&values->cal_a, &a, sizeof(a));
-    memcpy(&values->cal_b, &b, sizeof(b));
-    values->cal_min_mm = FOCUS_CALIBRATION_MIN_DISTANCE_MM;
-    values->cal_inf_tol = FOCUS_CALIBRATION_INFINITY_TOLERANCE_RAW;
+    values->cal_model = cal->model;
+    memcpy(&values->cal_offset, &cal->offset_raw, sizeof(double));
+    memcpy(&values->cal_a, &cal->a_raw_m, sizeof(double));
+    memcpy(&values->cal_b, &cal->b_m, sizeof(double));
+    memcpy(&values->cal_c2, &cal->c2_raw_m2, sizeof(double));
+    memcpy(&values->cal_c3, &cal->c3_raw_m3, sizeof(double));
+    values->cal_min_mm = cal->min_distance_mm;
+    values->cal_inf_tol = cal->infinity_tolerance_raw;
+}
+
+static void calibration_defaults(settings_values_t *values)
+{
+    const focus_calibration_t cal = focus_calibration_defaults();
+    settings_calibration_to_values(values, &cal);
 }
 
 void settings_values_default(settings_values_t *values)
@@ -167,8 +190,23 @@ static bool settings_record_valid(const uint8_t record[SETTINGS_RECORD_BYTES], u
     return true;
 }
 
+static bool is_previous_calibration_default(const focus_calibration_t *cal, bool legacy_record)
+{
+    if (cal->min_distance_mm != 1000U || cal->infinity_tolerance_raw != 50U) return false;
+    if (cal->model == FOCUS_MODEL_CUBIC) {
+        return cal->b_m == 0.0 &&
+               ((cal->offset_raw == 688.1431860929067 && cal->a_raw_m == 17712.409932736486 &&
+                 cal->c2_raw_m2 == -741.9328068466506 && cal->c3_raw_m3 == 1292.224610935983) ||
+                (cal->offset_raw == 960.0 && cal->a_raw_m == 15784.698143014888 &&
+                 cal->c2_raw_m2 == 2930.284913331706 && cal->c3_raw_m3 == -678.6211821685399));
+    }
+    return legacy_record && cal->offset_raw == 1016.0 &&
+           ((cal->a_raw_m == 14898.9422517 && cal->b_m == 0.25014189161) ||
+            (cal->a_raw_m == 17180.9174492606 && cal->b_m == 0.0));
+}
+
 esp_err_t settings_record_decode(const uint8_t record[SETTINGS_RECORD_BYTES],
-                                 settings_values_t *values, uint32_t *sequence, bool *calibration_missing)
+                                 settings_values_t *values, uint32_t *sequence, bool *calibration_needs_save)
 {
     if (!settings_record_valid(record, sequence)) {
         return ESP_ERR_INVALID_CRC;
@@ -212,14 +250,23 @@ esp_err_t settings_record_decode(const uint8_t record[SETTINGS_RECORD_BYTES],
     bool complete = true;
     for (int key = SETTINGS_CAL_OFFSET; key <= SETTINGS_CAL_INF_TOL; ++key)
         complete = complete && seen[find_parameter((settings_key_t)key)];
+    const bool seen_model = seen[find_parameter(SETTINGS_CAL_MODEL)];
+    const bool seen_c2 = seen[find_parameter(SETTINGS_CAL_C2)];
+    const bool seen_c3 = seen[find_parameter(SETTINGS_CAL_C3)];
+    const bool legacy_record = !seen_model && !seen_c2 && !seen_c3;
+    if (legacy_record) {
+        values->cal_model = FOCUS_MODEL_RECIPROCAL;
+        values->cal_c2 = 0;
+        values->cal_c3 = 0;
+    } else {
+        complete = complete && seen_model && seen_c2 && seen_c3;
+    }
     focus_calibration_t cal;
-    memcpy(&cal.offset_raw, &values->cal_offset, sizeof(double));
-    memcpy(&cal.a_raw_m, &values->cal_a, sizeof(double));
-    memcpy(&cal.b_m, &values->cal_b, sizeof(double));
-    cal.min_distance_mm = (uint32_t)values->cal_min_mm;
-    cal.infinity_tolerance_raw = (uint32_t)values->cal_inf_tol;
-    if (!complete || !focus_calibration_valid(&cal)) calibration_defaults(values);
-    if (calibration_missing) *calibration_missing = !complete || !focus_calibration_valid(&cal);
+    settings_calibration_from_values(values, &cal);
+    const bool use_defaults = !complete || !focus_calibration_valid(&cal) ||
+                              is_previous_calibration_default(&cal, legacy_record);
+    if (use_defaults) calibration_defaults(values);
+    if (calibration_needs_save) *calibration_needs_save = legacy_record || use_defaults;
     /* Don't allow old firmware to erase parameters introduced by newer firmware. */
     return unknown_parameter ? ESP_ERR_NOT_SUPPORTED : ESP_OK;
 }

@@ -6,7 +6,8 @@
 /* UI task only. Init/open/keys/refresh do not hold the LVGL lock. */
 void ui_settings_init(void);
 void ui_settings_open(void);
-bool ui_settings_handle_keys(hc165_key_events_t keys); /* true: return to HOME */
+typedef enum { UI_SETTINGS_STAY, UI_SETTINGS_HOME, UI_SETTINGS_CALIBRATE } ui_settings_result_t;
+ui_settings_result_t ui_settings_handle_keys(hc165_key_events_t keys);
 void ui_settings_refresh(void);
 /* Create once and render under the LVGL lock. */
 lv_obj_t *ui_settings_create(lv_obj_t *screen);

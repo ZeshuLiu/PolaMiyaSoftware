@@ -39,8 +39,8 @@ static esp_err_t load_records(void)
         }
         uint32_t sequence;
         settings_values_t values;
-        bool calibration_missing = false;
-        result = settings_record_decode(record, &values, &sequence, &calibration_missing);
+        bool calibration_needs_save = false;
+        result = settings_record_decode(record, &values, &sequence, &calibration_needs_save);
         if (result != ESP_OK && result != ESP_ERR_NOT_SUPPORTED) {
             continue;
         }
@@ -51,7 +51,7 @@ static esp_err_t load_records(void)
             newest_result = result;
             if (result == ESP_OK) {
                 store.values = values;
-                store.calibration_migration = calibration_missing;
+                store.calibration_migration = calibration_needs_save;
             }
         }
     }
@@ -285,21 +285,12 @@ esp_err_t settings_consume_film(void)
     return result;
 }
 
-static void calibration_from_values(const settings_values_t *values, focus_calibration_t *cal)
-{
-    memcpy(&cal->offset_raw, &values->cal_offset, sizeof(double));
-    memcpy(&cal->a_raw_m, &values->cal_a, sizeof(double));
-    memcpy(&cal->b_m, &values->cal_b, sizeof(double));
-    cal->min_distance_mm = (uint32_t)values->cal_min_mm;
-    cal->infinity_tolerance_raw = (uint32_t)values->cal_inf_tol;
-}
-
 esp_err_t settings_get_calibration(focus_calibration_t *cal)
 {
     if (!cal) return ESP_ERR_INVALID_ARG;
     if (!store.mutex) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(store.mutex, portMAX_DELAY);
-    calibration_from_values(&store.values, cal);
+    settings_calibration_from_values(&store.values, cal);
     xSemaphoreGive(store.mutex);
     return ESP_OK;
 }
@@ -310,18 +301,10 @@ esp_err_t settings_save_calibration(const focus_calibration_t *cal)
     if (!store.mutex) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(store.mutex, portMAX_DELAY);
     settings_values_t values = store.persisted_values;
-    memcpy(&values.cal_offset, &cal->offset_raw, sizeof(double));
-    memcpy(&values.cal_a, &cal->a_raw_m, sizeof(double));
-    memcpy(&values.cal_b, &cal->b_m, sizeof(double));
-    values.cal_min_mm = cal->min_distance_mm;
-    values.cal_inf_tol = cal->infinity_tolerance_raw;
+    settings_calibration_to_values(&values, cal);
     const esp_err_t result = commit_values_locked(&values);
     if (result == ESP_OK) {
-        store.values.cal_offset = values.cal_offset;
-        store.values.cal_a = values.cal_a;
-        store.values.cal_b = values.cal_b;
-        store.values.cal_min_mm = values.cal_min_mm;
-        store.values.cal_inf_tol = values.cal_inf_tol;
+        settings_calibration_to_values(&store.values, cal);
         store.status.dirty = memcmp(&store.values, &store.persisted_values, sizeof(store.values)) != 0;
     }
     xSemaphoreGive(store.mutex);

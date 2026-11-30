@@ -15,6 +15,7 @@
 #include "adc_measure.h"
 #include "power_monitor.h"
 #include "runtime_diagnostics.h"
+#include "wifi_control.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -201,6 +202,9 @@ void app_main(void)
     boot_screen_complete(adc_result);
     boot_screen_finish();
 
+    const esp_err_t aes_result = wifi_control_init_aes();
+    if (aes_result != ESP_OK)
+        ESP_LOGW(TAG, "Network AES interrupt init failed: %s", esp_err_to_name(aes_result));
     const esp_err_t focus_result = focus_init_with_cpu1_interrupt();
     if (focus_result != ESP_OK) ESP_LOGW(TAG, "FocusUnit UART init failed: %s", esp_err_to_name(focus_result));
     const esp_err_t film_reload_result = film_reload_start();

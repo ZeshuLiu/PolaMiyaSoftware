@@ -123,6 +123,7 @@ static esp_err_t open_web(void)
     return wifi_web_request(true);
 }
 
+enum { BACKLIGHT_ITEM, FILM_ITEM, NETWORK_ITEM, SEEK_ZERO_ITEM, FOCUS_CAL_ITEM, BACK_ITEM };
 static const ui_menu_item_t settings_items[] = {
     {.title = "BACKLIGHT", .type = UI_MENU_NUMBER,
      .number = {.minimum = 0, .maximum = 100, .step = 5, .unit = "%",
@@ -133,7 +134,8 @@ static const ui_menu_item_t settings_items[] = {
     {.title = "SEEK ZERO", .type = UI_MENU_ACTION,
      .action = {.run = start_home, .enabled = home_enabled,
                 .busy = focus_position_is_homing, .status = focus_position_message}},
-    {.title = "BACK", .type = UI_MENU_BACK},
+    [FOCUS_CAL_ITEM] = {.title = "FOCUS CAL", .type = UI_MENU_PAGE},
+    [BACK_ITEM] = {.title = "BACK", .type = UI_MENU_BACK},
 };
 
 /* The Wi-Fi and BLE controls apply their preferences immediately. */
@@ -219,16 +221,16 @@ static void report_result(const ui_menu_t *menu, ui_menu_result_t result)
     }
 }
 
-bool ui_settings_handle_keys(hc165_key_events_t keys)
+ui_settings_result_t ui_settings_handle_keys(hc165_key_events_t keys)
 {
-    if (!(keys.short_press | keys.long_press)) return false;
+    if (!(keys.short_press | keys.long_press)) return UI_SETTINGS_STAY;
     if (web_page) {
         if (keys.short_press & HC165_KEY2) {
             web_page = false;
             const esp_err_t result = wifi_web_request(false);
             if (result != ESP_OK) ESP_LOGW("ui_settings", "Web stop request: %s", esp_err_to_name(result));
         }
-        return false;
+        return UI_SETTINGS_STAY;
     }
     ui_settings_refresh();
     ui_menu_t *menu = active_menu();
@@ -238,19 +240,19 @@ bool ui_settings_handle_keys(hc165_key_events_t keys)
             ui_menu_cancel(menu); /* Cancel candidate; never save it by holding. */
             notice = NULL;
             notice_error = false;
-            return false;
+            return UI_SETTINGS_STAY;
         }
         if (menu->phase == UI_MENU_EDIT) {
             const ui_menu_result_t result = ui_menu_confirm(menu);
             report_result(menu, result);
-            if (result == UI_MENU_FAILED) return false;
+            if (result == UI_MENU_FAILED) return UI_SETTINGS_STAY;
         }
         /* This handler runs before display locking. All EEPROM I/O stays here. */
         const esp_err_t result = settings_commit();
         notice = result == ESP_OK ? "SAVED" : "SAVE FAILED";
         notice_error = result != ESP_OK;
         if (result != ESP_OK) ESP_LOGW("ui_settings", "Save: %s", esp_err_to_name(result));
-        return false;
+        return UI_SETTINGS_STAY;
     }
     if (keys.short_press & HC165_KEY2) {
         if (item->type == UI_MENU_SUBMENU && item->choice.write == write_wifi) {
@@ -263,15 +265,22 @@ bool ui_settings_handle_keys(hc165_key_events_t keys)
         const ui_menu_result_t result = ui_menu_confirm(menu);
         report_result(menu, result);
         if (result == UI_MENU_ENTER) {
+            if (!network_page && menu->selected == FOCUS_CAL_ITEM) {
+                const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+                if (focus_position_calibration_begin(now_ms) == ESP_OK) return UI_SETTINGS_CALIBRATE;
+                notice = "NOT READY";
+                notice_error = true;
+                return UI_SETTINGS_STAY;
+            }
             ui_menu_cancel(&network_menu);
             network_menu.selected = 0;
             network_page = true;
         } else if (result == UI_MENU_LEAVE) {
             wifi_pair_cancel();
-            if (!network_page) return true;
+            if (!network_page) return UI_SETTINGS_HOME;
             network_page = false;
         }
-        return false;
+        return UI_SETTINGS_STAY;
     }
     const bool up = (keys.short_press & HC165_KEY3) != 0;
     const bool down = (keys.short_press & HC165_KEY1) != 0;
@@ -281,7 +290,7 @@ bool ui_settings_handle_keys(hc165_key_events_t keys)
         const ui_menu_result_t result = ui_menu_move(menu, up ? -1 : 1);
         report_result(menu, result);
     }
-    return false;
+    return UI_SETTINGS_STAY;
 }
 
 lv_obj_t *ui_settings_create(lv_obj_t *screen)

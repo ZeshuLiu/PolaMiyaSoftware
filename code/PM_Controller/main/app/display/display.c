@@ -13,6 +13,7 @@
 #endif
 
 static const char *TAG = "display";
+static esp_lcd_panel_handle_t display_panel;
 
 void *pm_lvgl_psram_pool_alloc(size_t size)
 {
@@ -47,6 +48,7 @@ static void report_slow_render(lv_event_t *event)
 
 lv_display_t *display_init(const lcd_st7789_t *lcd)
 {
+    display_panel = lcd->panel;
     const lvgl_port_cfg_t port_config = ESP_LVGL_PORT_INIT_CONFIG();
     ESP_ERROR_CHECK(lvgl_port_init(&port_config));
 
@@ -93,4 +95,11 @@ lv_display_t *display_init(const lcd_st7789_t *lcd)
     ESP_ERROR_CHECK(esp_lcd_panel_set_gap(lcd->panel, 34, 0));
     lvgl_port_unlock();
     return display;
+}
+
+void display_set_landscape(lv_display_t *display, bool landscape)
+{
+    lv_display_set_rotation(display, landscape ? LV_DISPLAY_ROTATION_90 : LV_DISPLAY_ROTATION_180);
+    /* The 34-pixel margin follows the short side when MADCTL swaps axes. */
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(display_panel, landscape ? 0 : 34, landscape ? 34 : 0));
 }

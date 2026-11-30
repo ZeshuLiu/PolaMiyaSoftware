@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <string.h>
 
 static httpd_handle_t server;
 static atomic_bool desired_running;
@@ -26,21 +27,31 @@ static esp_err_t home(httpd_req_t *request)
         "<title>PolaMiya 对焦标定</title><style>body{font:16px system-ui;max-width:36rem;"
         "margin:2rem auto;padding:0 1rem;line-height:1.6;color:#12352b}"
         "label{display:block;margin:1rem 0}input{display:block;width:100%;box-sizing:border-box;"
-        "padding:.5rem}button{padding:.7rem;margin-right:.5rem}</style>"
-        "<h1>对焦标定</h1><p>RAW = OFFSET + A / (d - B)，距离 d 单位：米。</p>"
-        "<p>A 必须大于 0；B 必须小于最小距离（米）。最小距离 1–20000 mm，容差 0–10000 RAW。</p>"
-        "<form id='f'><label>OFFSET（RAW）<input id='offset' type='number' step='any' required></label>"
+        "padding:.5rem}label[hidden]{display:none}button{padding:.7rem;margin-right:.5rem}</style>"
+        "<h1>对焦标定</h1><p id='formula'></p>"
+        "<form id='f'><label>曲线<select id='model'><option value='1'>三次</option>"
+        "<option value='0'>传统倒数</option></select></label>"
+        "<label>无穷远（RAW）<input id='offset' type='number' step='any' required></label>"
         "<label>A（RAW·m）<input id='a' type='number' step='any' required></label>"
         "<label>B（m）<input id='b' type='number' step='any' required></label>"
-        "<label>最小距离（mm）<input id='min' type='number' step='1' required></label>"
-        "<label>无穷远显示容差（RAW）<input id='tol' type='number' step='1' required></label>"
+        "<label>C2（RAW·m²）<input id='c2' type='number' step='any' required></label>"
+        "<label>C3（RAW·m³）<input id='c3' type='number' step='any' required></label>"
+        "<label>最小距离（mm）<input id='min' type='number' step='1' min='1' max='20000' required></label>"
+        "<label>无穷远显示容差（RAW）<input id='tol' type='number' step='1' min='0' max='10000' required></label>"
         "<button>保存</button><button type='button' id='reset'>恢复默认值</button></form><p id='msg'></p>"
-        "<script>const ids=['offset','a','b','min','tol'],msg=document.querySelector('#msg');"
+        "<script>const el=id=>document.getElementById(id),msg=el('msg'),model=el('model');"
+        "const ids=['model','offset','a','b','c2','c3','min','tol'];"
+        "function showModel(){const cubic=model.value==='1';"
+        "for(const id of ['b','c2','c3']){const input=el(id);"
+        "input.disabled=id==='b'?cubic:!cubic;input.parentElement.hidden=input.disabled}"
+        "el('formula').textContent=cubic?'RAW = OFFSET + A/d + C2/d² + C3/d³，d 单位为米。':"
+        "'RAW = OFFSET + A/(d − B)，d 和 B 单位为米。';}model.onchange=showModel;showModel();"
         "async function load(){let r=await fetch('/calibration');if(!r.ok)throw Error(await r.text());"
-        "let v=await r.json();ids.forEach(k=>document.getElementById(k).value=v[k])}"
+        "let v=await r.json();ids.forEach(k=>el(k).value=v[k]);showModel()}"
         "document.querySelector('#f').onsubmit=async e=>{e.preventDefault();try{"
-        "let r=await fetch('/calibration',{method:'POST',headers:{'Content-Type':'text/plain'},"
-        "body:ids.map(k=>document.getElementById(k).value).join('\\n')});"
+        "const cubic=model.value==='1',fields=cubic?['offset','a','c2','c3','min','tol']:['offset','a','b','min','tol'];"
+        "const body=(cubic?'cubic\\n':'')+fields.map(k=>el(k).value).join('\\n');"
+        "let r=await fetch('/calibration',{method:'POST',headers:{'Content-Type':'text/plain'},body});"
         "msg.textContent=await r.text();if(r.ok)await load()}catch(e){msg.textContent='连接失败'}};"
         "document.querySelector('#reset').onclick=async()=>{try{let r=await fetch('/defaults',{method:'POST'});"
         "msg.textContent=await r.text();if(r.ok)await load()}catch(e){msg.textContent='连接失败'}};"
@@ -57,8 +68,10 @@ static esp_err_t read_calibration(httpd_req_t *request)
     if (focus_calibration_get(&c) != ESP_OK)
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Read failed");
     char json[256];
-    snprintf(json, sizeof(json), "{\"offset\":%.17g,\"a\":%.17g,\"b\":%.17g,\"min\":%lu,\"tol\":%lu}",
-             c.offset_raw, c.a_raw_m, c.b_m, (unsigned long)c.min_distance_mm,
+    snprintf(json, sizeof(json), "{\"model\":%u,\"offset\":%.17g,\"a\":%.17g,\"b\":%.17g,"
+             "\"c2\":%.17g,\"c3\":%.17g,\"min\":%lu,\"tol\":%lu}",
+             (unsigned)c.model, c.offset_raw, c.a_raw_m, c.b_m, c.c2_raw_m2, c.c3_raw_m3,
+             (unsigned long)c.min_distance_mm,
              (unsigned long)c.infinity_tolerance_raw);
     httpd_resp_set_type(request, "application/json");
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
@@ -87,11 +100,22 @@ static esp_err_t write_calibration(httpd_req_t *request)
         used += (size_t)n;
     }
     body[used] = 0;
-    focus_calibration_t c;
+    focus_calibration_t c = {0};
     unsigned long long min, tol;
     int end = 0;
-    if (sscanf(body, "%lf %lf %lf %llu %llu %n", &c.offset_raw, &c.a_raw_m, &c.b_m,
-               &min, &tol, &end) != 5 || body[end] != 0 || min > UINT32_MAX || tol > UINT32_MAX)
+    const char *numbers = body;
+    bool parsed;
+    if (strncmp(body, "cubic\n", sizeof("cubic\n") - 1) == 0) {
+        c.model = FOCUS_MODEL_CUBIC;
+        numbers += sizeof("cubic\n") - 1;
+        parsed = sscanf(numbers, "%lf %lf %lf %lf %llu %llu %n", &c.offset_raw, &c.a_raw_m,
+                        &c.c2_raw_m2, &c.c3_raw_m3, &min, &tol, &end) == 6;
+    } else {
+        c.model = FOCUS_MODEL_RECIPROCAL;
+        parsed = sscanf(numbers, "%lf %lf %lf %llu %llu %n", &c.offset_raw, &c.a_raw_m,
+                        &c.b_m, &min, &tol, &end) == 5;
+    }
+    if (!parsed || numbers[end] != 0 || min > UINT32_MAX || tol > UINT32_MAX)
         return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid numbers");
     c.min_distance_mm = (uint32_t)min;
     c.infinity_tolerance_raw = (uint32_t)tol;

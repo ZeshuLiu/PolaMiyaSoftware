@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Fit focus RAW against object distance using a thin-lens-inspired curve.
+"""Fit focus RAW as a cubic in inverse object distance by default.
 
 Usage (from any working directory):
     python path/to/Cal/fit_focus.py cal90DA724F2FBC.csv
     python path/to/Cal/fit_focus.py path/to/another.csv
 
 Input: two columns, distance in metres then RAW; optional header. Infinity may
-be INF, infinity, ∞ or 无穷远. Results are grouped by device in Cal/Result.
+be INF, infinity, ∞ or 无穷远. Infinity rows participate at 1/d = 0.
+Use --fix-infinity to fix the offset to the mean of the INF rows.
+Results are grouped by device in Cal/Result.
 Dependencies: numpy, scipy, matplotlib (python -m pip install numpy scipy matplotlib).
 No firmware is built, changed or flashed. Original measurements are never edited.
 """
@@ -14,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import io
 import json
@@ -36,6 +38,7 @@ except ImportError as error:
 
 REFERENCE = "https://www.edmundoptics.com/knowledge-center/application-notes/imaging/basic-lens-selection/"
 SCRIPT_DIR = Path(__file__).resolve().parent
+MODEL_KINDS = {"cubic": "inverse_distance_cubic", "reciprocal": "offset_reciprocal"}
 
 
 @dataclass(frozen=True)
@@ -51,21 +54,73 @@ class Model:
     a_raw_m: float
     b_m: float
     infinity_anchored: bool
+    kind: str = MODEL_KINDS["reciprocal"]
+    c2_raw_m2: float = 0.0
+    c3_raw_m3: float = 0.0
+
+    @property
+    def is_cubic(self) -> bool:
+        return self.kind == MODEL_KINDS["cubic"]
+
+    def cubic_term(self, reciprocal):
+        return reciprocal * (self.a_raw_m + reciprocal * (self.c2_raw_m2 + reciprocal * self.c3_raw_m3))
+
+    def distance_term(self, distance_m):
+        distance = np.asarray(distance_m, dtype=float)
+        if np.any(np.isnan(distance) | (distance <= max(0.0, self.b_m))):
+            raise ValueError("Prediction distance must be positive and greater than the model pole.")
+        reciprocal = 1.0 / distance  # Positive infinity maps exactly to zero.
+        if self.is_cubic:
+            return self.cubic_term(reciprocal)
+        return self.a_raw_m * reciprocal / (1.0 - self.b_m * reciprocal)
 
     def predict(self, distance_m):
-        distance = np.asarray(distance_m, dtype=float)
-        if np.any(np.isnan(distance) | (distance <= self.b_m)):
-            raise ValueError("Prediction distance must be greater than model pole B.")
-        reciprocal = 1.0 / distance  # Positive infinity maps exactly to zero.
-        return self.raw_infinity + self.a_raw_m * reciprocal / (1.0 - self.b_m * reciprocal)
+        return self.raw_infinity + self.distance_term(distance_m)
 
-    def inverse(self, raw):
+    def validate_cubic_domain(self, nearest: float) -> None:
+        if not self.is_cubic:
+            return
+        upper = 1.0 / nearest
+        slope_locations = [0.0, upper]
+        if self.c3_raw_m3 != 0:
+            vertex = -self.c2_raw_m2 / (3 * self.c3_raw_m3)
+            if 0 < vertex < upper:
+                slope_locations.append(vertex)
+        slopes = np.polynomial.polynomial.polyval(
+            slope_locations, [self.a_raw_m, 2 * self.c2_raw_m2, 3 * self.c3_raw_m3])
+        if self.a_raw_m == 0 or not np.all(np.isfinite(slopes)) or np.any(slopes * np.sign(self.a_raw_m) < 0):
+            raise ValueError("Cubic is not monotonic between infinity and the nearest measurement.")
+
+    def inverse(self, raw, nearest: float | None = None):
         delta = np.asarray(raw, dtype=float) - self.raw_infinity
+        if self.is_cubic:
+            if nearest is None or nearest <= 0:
+                raise ValueError("Cubic inverse requires the nearest calibrated distance.")
+            upper = np.full_like(delta, 1.0 / nearest)
+            lower = np.zeros_like(delta)
+            direction = np.sign(self.a_raw_m)
+            target = delta * direction
+            within = (target > 0) & (target <= self.distance_term(nearest) * direction)
+            for _ in range(53):
+                mid = (lower + upper) / 2
+                below = self.cubic_term(mid) * direction < target
+                lower = np.where(below, mid, lower)
+                upper = np.where(below, upper, mid)
+            result = np.full_like(delta, np.nan)
+            np.divide(2.0, lower + upper, out=result, where=within)
+            return np.where(delta == 0, np.inf, result)
         result = np.full_like(delta, np.inf)
         np.divide(self.a_raw_m, delta, out=result, where=delta != 0)
         result = np.where(delta == 0, np.inf, self.b_m + result)
         return np.where((delta != 0) & (delta * self.a_raw_m <= 0), np.nan, result)
 
+    def formula_lines(self) -> tuple[str, str]:
+        if self.is_cubic:
+            return (f"RAW(d) = {self.raw_infinity:.12g} + ({self.a_raw_m:.12g})/d"
+                    f" + ({self.c2_raw_m2:.12g})/d^2 + ({self.c3_raw_m3:.12g})/d^3",
+                    "d(RAW): solve the cubic in x = 1/d over the calibrated interval.")
+        return (f"RAW(d) = {self.raw_infinity:.12g} + ({self.a_raw_m:.12g}) / (d - ({self.b_m:.12g}))",
+                f"d(RAW) = {self.b_m:.12g} + ({self.a_raw_m:.12g}) / (RAW - ({self.raw_infinity:.12g}))")
 
 def resolve_input(filename: str) -> Path:
     candidate = Path(filename).expanduser()
@@ -130,7 +185,7 @@ def fit_model(distance: np.ndarray, raw: np.ndarray, infinity_raw: float | None)
 
     Constrain 0 <= B <= 0.95 * nearest finite distance. Scan first, then refine
     the best interval to avoid depending on an arbitrary nonlinear initial guess.
-    Infinity rows are retained; when present their mean is a fixed anchor.
+    Infinity rows are retained. An explicit infinity_raw fixes the intercept.
     """
     q = 1.0 / distance
     upper = 0.95 * float(np.min(distance[np.isfinite(distance)]))
@@ -160,12 +215,43 @@ def fit_model(distance: np.ndarray, raw: np.ndarray, infinity_raw: float | None)
     return Model(baseline, a, b, infinity_raw is not None)
 
 
-def fit_offset(distance: np.ndarray, raw: np.ndarray, reference: dict) -> Model:
-    a, b = float(reference["a_raw_m"]), float(reference["b_m"])
-    if not np.isfinite(a) or not np.isfinite(b) or a == 0 or np.any(distance <= b):
-        raise ValueError("Invalid reference parameters or measurement distance at/below reference pole.")
-    baseline = float(np.mean(raw - a / (distance - b)))
-    return Model(baseline, a, b, False)
+def fit_cubic(distance: np.ndarray, raw: np.ndarray, infinity_raw: float | None) -> Model:
+    design = np.polynomial.polynomial.polyvander(1.0 / distance, 3)
+    if infinity_raw is None:
+        coefficients, _, rank, _ = np.linalg.lstsq(design, raw, rcond=None)
+        needed = 4
+    else:
+        fitted, _, rank, _ = np.linalg.lstsq(design[:, 1:], raw - infinity_raw, rcond=None)
+        coefficients = np.r_[infinity_raw, fitted]
+        needed = 3
+    if rank != needed:
+        raise ValueError("Cubic fit needs at least three distinct finite distances with INF, or four without INF.")
+    if not np.all(np.isfinite(coefficients)):
+        raise ValueError("Cubic fit did not identify finite coefficients.")
+    baseline, a, c2, c3 = map(float, coefficients)
+    model = Model(baseline, a, 0.0, infinity_raw is not None, MODEL_KINDS["cubic"], c2, c3)
+    model.validate_cubic_domain(float(np.min(distance)))
+    return model
+
+
+def reference_from_json(data: dict) -> Model:
+    kind = data["kind"]
+    a = float(data["a_raw_m"])
+    if kind == MODEL_KINDS["cubic"]:
+        model = Model(0.0, a, 0.0, False, kind, float(data["c2_raw_m2"]), float(data["c3_raw_m3"]))
+    elif kind == MODEL_KINDS["reciprocal"]:
+        model = Model(0.0, a, float(data["b_m"]), False)
+    else:
+        raise ValueError(f"Unsupported reference model kind: {kind}")
+    if a == 0 or not np.all(np.isfinite([a, model.b_m, model.c2_raw_m2, model.c3_raw_m3])):
+        raise ValueError("Invalid reference model coefficients.")
+    return model
+
+
+def fit_offset(distance: np.ndarray, raw: np.ndarray, reference: Model) -> Model:
+    reference.validate_cubic_domain(float(np.min(distance)))
+    baseline = float(np.mean(raw - reference.distance_term(distance)))
+    return replace(reference, raw_infinity=baseline)
 
 
 def metrics(observed: np.ndarray, predicted: np.ndarray) -> dict:
@@ -180,8 +266,8 @@ def metrics(observed: np.ndarray, predicted: np.ndarray) -> dict:
     }
 
 
-def finite_loo(distance: np.ndarray, raw: np.ndarray, infinity_raw: float | None) -> np.ndarray:
-    """Leave out one finite row; retain the measured infinity anchor in training.
+def finite_loo(distance: np.ndarray, raw: np.ndarray, infinity_raw: float | None, fit=fit_model) -> np.ndarray:
+    """Leave out one finite row and retain all infinity rows.
 
     This is a calibration diagnostic, not an independent repeated measurement.
     An unavailable/out-of-domain prediction remains NaN, never silently removed.
@@ -191,9 +277,12 @@ def finite_loo(distance: np.ndarray, raw: np.ndarray, infinity_raw: float | None
         return predicted
     for index in np.flatnonzero(np.isfinite(distance)):
         keep = np.arange(len(raw)) != index
-        model = fit_model(distance[keep], raw[keep], infinity_raw)
-        if distance[index] > model.b_m:
+        try:
+            model = fit(distance[keep], raw[keep], infinity_raw)
+            model.validate_cubic_domain(float(np.min(distance)))
             predicted[index] = float(model.predict(distance[index]))
+        except ValueError:
+            continue
     return predicted
 
 
@@ -205,8 +294,8 @@ def distance_label(value: float) -> str:
 
 def write_tables(output: Path, stem: str, points: list[Observation], model: Model,
                  predicted: np.ndarray, loo: np.ndarray, samples: int) -> None:
-    inverse = model.inverse([point.raw for point in points])
     nearest = min(point.distance_m for point in points)
+    inverse = model.inverse([point.raw for point in points], nearest)
     with (output / f"{stem}_points.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["source_line", "distance_m", "inverse_distance_1_per_m", "raw_measured",
@@ -241,7 +330,8 @@ def plot_result(output: Path, stem: str, distance: np.ndarray, raw: np.ndarray,
     nearest, farthest = float(np.min(distance[finite])), float(np.max(distance[finite]))
     d_curve = np.linspace(nearest, max(10.0, farthest * 1.12), 1200)
     blue, orange = "#2166ac", "#d68a1f"
-    axes[0, 0].plot(d_curve, model.predict(d_curve), color=blue, label="Offset reciprocal fit")
+    fit_label = "Cubic in 1/d" if model.is_cubic else "Offset reciprocal fit"
+    axes[0, 0].plot(d_curve, model.predict(d_curve), color=blue, label=fit_label)
     axes[0, 0].scatter(distance[finite], raw[finite], color=orange, s=35, zorder=3, label="Measurements")
     axes[0, 0].axhline(model.raw_infinity, color="#777777", ls=":", label="Infinity RAW")
     axes[0, 0].set(xlabel="Object distance d (m)", ylabel="Focus position (RAW)", title="Distance to RAW")
@@ -271,12 +361,19 @@ def plot_result(output: Path, stem: str, distance: np.ndarray, raw: np.ndarray,
     result = summary["finite_fit_metrics"]
     loo = summary["finite_loo_metrics"]
     r_squared = "n/a" if result["r_squared"] is None else f"{result['r_squared']:.6f}"
+    model_notes = (
+        ["RAW = R_inf + A/d + C2/d^2 + C3/d^3",
+         f"C2 = {model.c2_raw_m2:.6f} RAW m^2   C3 = {model.c3_raw_m3:.6f} RAW m^3"]
+        if model.is_cubic else
+        ["RAW = R_inf + A / (d - B)", f"B = {model.b_m:.9f} m (effective offset)"]
+    )
+    infinity_label = {"fixed": "fixed to CSV INF", "fitted": "fitted with CSV INF",
+                      "extrapolated": "extrapolated"}[summary["model"]["infinity_strategy"]]
     notes = [
-        "RAW = R_inf + A / (d - B)",
+        *model_notes,
         f"R_inf = {model.raw_infinity:.6f} RAW",
         f"A = {model.a_raw_m:.6f} RAW m",
-        f"B = {model.b_m:.9f} m  (effective offset)",
-        f"Infinity: {'measured anchor' if model.infinity_anchored else 'estimated asymptote'}",
+        f"Infinity: {infinity_label}",
         f"Finite samples: {result['count']}",
         f"RMSE = {result['rmse_raw']:.2f} RAW",
         f"MAE = {result['mae_raw']:.2f} RAW",
@@ -284,7 +381,6 @@ def plot_result(output: Path, stem: str, distance: np.ndarray, raw: np.ndarray,
         f"R-squared = {r_squared}",
         f"Finite leave-one-out RMSE = {loo['rmse_raw']:.2f} RAW" if loo else "Finite leave-one-out: unavailable",
         f"Model domain: d >= {nearest:g} m; infinity at 1/d = 0",
-        "B is not an independently measured focal length.",
     ]
     axes[1, 1].text(0, 0.98, "Model and finite-point errors", va="top", fontsize=13, fontweight="bold")
     axes[1, 1].text(0, 0.88, "\n".join(notes), va="top", fontsize=10.5, linespacing=1.5)
@@ -298,28 +394,41 @@ def write_report(output: Path, stem: str, points: list[Observation], model: Mode
     result = summary["finite_fit_metrics"]
     loo = summary["finite_loo_metrics"]
     offset_only = summary.get("reference_model") is not None
-    anchor = ("固定参考曲线的距离项，用全部输入点等权估计整体偏差；无穷远 RAW 即该偏差" if offset_only else
-              "CSV 中无穷远 RAW 的平均值，固定不参与自由优化" if model.infinity_anchored else "文件无 INF 行，无穷远 RAW 为拟合外推值")
+    anchor = {
+        "fixed": "固定为 CSV 中 INF 行的 RAW 平均值",
+        "fitted": "CSV 中 INF 行和有限距离点等权参与拟合",
+        "extrapolated": "从有限距离点外推无穷远 RAW",
+    }[summary["model"]["infinity_strategy"]]
+    if offset_only:
+        method = ["沿用参考曲线的距离项，等权拟合整体偏差。"]
+        option = f" --reference-model \"{summary['reference_model']['filename']}\""
+    elif model.is_cubic:
+        method = ["令 x = 1/d，以 x、x²、x³ 拟合 RAW。无穷远对应 x = 0。默认连同常数项一起拟合。",
+                  "反算在从无穷远到最近测点的单调区间内求解三次方程。超出该区间的 RAW 留空。"]
+        option = ""
+    else:
+        method = ["用移位倒数近似薄透镜伸出量。B 是有效距离偏置，可吸收测距基准与简化模型的影响。",
+                  f"方程参考：[Edmund Optics: Basic Lens Selection]({REFERENCE})。",
+                  "优化扫描 B，并在每个 B 下线性求解 A。默认同时求解常数项。B 约束为 [0, 0.95 × 最近实测距离]。"]
+        option = " --model reciprocal"
+    if model.infinity_anchored:
+        option += " --fix-infinity"
     lines = [f"# {stem} 对焦校准拟合", "", "## 曲线", "", "距离 d 的单位为 m，RAW 为编码器位置计数。", "", "```text",
-             f"RAW(d) = {model.raw_infinity:.12g} + ({model.a_raw_m:.12g}) / (d - ({model.b_m:.12g}))",
-             f"d(RAW) = {model.b_m:.12g} + ({model.a_raw_m:.12g}) / (RAW - ({model.raw_infinity:.12g}))",
+             *model.formula_lines(),
              "```", "", f"- 无穷远策略：{anchor}。",
              f"- 模型使用范围：d ≥ {summary['domain']['minimum_distance_m']:g} m；最远实测有限点 {summary['domain']['maximum_measured_finite_distance_m']:g} m。",
              "- 所有原始点均保留，以 RAW 误差等权最小二乘拟合，不自动剔除大残差点。",
-             "- B 是拟合的有效距离偏置，可吸收测距基准与简化模型的影响，不等于独立测出的镜头焦距。",
-             "", "## 方法", "", "采用用户给定的 RAW 与镜头伸出量线性关系。薄透镜方程 1/f = 1/u + 1/v 可得 v-f = f²/(u-f)，因此用带偏置的反比例曲线拟合 RAW。这是物理启发的近似校准模型，不将复合镜头或成像面测距关系当成完美薄透镜。",
-             f"\n方程参考：[Edmund Optics: Basic Lens Selection]({REFERENCE})。",
-             "\n优化先扫描 B，每个 B 下线性求解 A（无 INF 时同时求解 R∞），再做有界一维精细优化。B 约束为 [0, 0.95 × 最近实测距离]，避免校准范围内出现极点。INF 按 1/d=0 处理，不替换成某个人为大距离。",
+             "", "## 方法", "", "\n\n".join(method),
              "", "## 有限距离点误差", "", f"- 样本数：{result['count']}",
              f"- RMSE：{result['rmse_raw']:.6f} RAW", f"- MAE：{result['mae_raw']:.6f} RAW",
              f"- 最大绝对残差：{result['max_absolute_error_raw']:.6f} RAW",
              f"- R²：{result['r_squared']:.9f}" if result['r_squared'] is not None else "- R²：不可定义",
              f"- 有限点留一评估 RMSE：{loo['rmse_raw']:.6f} RAW" if loo else "- 有限点留一评估：不可用，见 JSON 中 unavailable 数量。",
-             ("\n留一评估只留出有限点，其余点用于估计整体偏差。" if offset_only else "\n固定的 INF 锚点不计入上述有限点精度指标；留一评估仅留出有限点，INF 锚点仍在训练集中。") + "这些是拟合残差，不代表实机合焦精度或重复性。",
+             "\n有限点精度指标独立于 INF 行。留一评估仅留出有限点，保留所有 INF 行。拟合残差与实机合焦精度和重复性需分别评估。",
              "", "## 逐点结果", "", "| 物距 m | 实测 RAW | 拟合 RAW | 拟合−实测 RAW |", "| ---: | ---: | ---: | ---: |"]
     for point, value in zip(points, predicted):
         lines.append(f"| {distance_label(point.distance_m)} | {point.raw:g} | {value:.3f} | {value - point.raw:+.3f} |")
-    lines += ["", "## 输出与使用", "", "```bash", f"python fit_focus.py {summary['source']['filename']}", "```", "",
+    lines += ["", "## 输出与使用", "", "```bash", f"python fit_focus.py \"{summary['source']['filename']}\"{option}", "```", "",
               "依赖：numpy、scipy、matplotlib。从任意目录调用脚本均可；参数可以是当前目录路径或 Cal 内的文件名。详细结果输出到 Result/设备序列号，简明公式输出到 Result/Formula；相同输入文件名重新运行会更新对应结果。文件名以 cal 加 12 位 MAC 开头时使用 MAC 作为序列号，其他文件名使用文件名作为文件夹名。",
               "", "- `*_fit.png` / `*_fit.svg`：曲线、倒距离图及残差图。",
               "- `*_model.json`：全精度参数、公式、源数据 SHA256、数值库版本和误差指标。",
@@ -332,40 +441,49 @@ def write_report(output: Path, stem: str, points: list[Observation], model: Mode
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("filename", help="CSV path, or a filename in this script's Cal directory")
+    parser.add_argument("--model", choices=MODEL_KINDS, help="Model to fit (default: cubic, or the reference model's kind)")
     parser.add_argument("--reference-model", help="Reference model JSON: fix its distance term and fit only the device offset")
+    parser.add_argument("--fix-infinity", action="store_true", help="Fix the offset to the mean of the CSV INF rows")
     parser.add_argument("--points", type=int, default=1001, help="Number of dense curve samples (default: 1001)")
     args = parser.parse_args()
     if args.points < 2:
         parser.error("--points must be at least 2")
+    if args.fix_infinity and args.reference_model:
+        parser.error("--fix-infinity cannot be combined with --reference-model")
     try:
         source = resolve_input(args.filename)
         reference_path = resolve_input(args.reference_model) if args.reference_model else None
-        reference = json.loads(reference_path.read_text(encoding="utf-8")) if reference_path else None
-        if reference and reference.get("model", {}).get("kind") != "offset_reciprocal":
-            raise ValueError("Reference JSON must contain an offset_reciprocal model.")
+        reference = reference_from_json(json.loads(reference_path.read_text(encoding="utf-8"))["model"]) if reference_path else None
+        if reference and args.model and MODEL_KINDS[args.model] != reference.kind:
+            raise ValueError("--model must match the kind in --reference-model.")
+        fit = fit_model if args.model == "reciprocal" else fit_cubic
         points = read_observations(source, offset_only=reference is not None)
         distance = np.array([point.distance_m for point in points])
         raw = np.array([point.raw for point in points])
         finite = np.isfinite(distance)
-        anchor = float(np.mean(raw[~finite])) if np.any(~finite) else None
-        model = fit_offset(distance, raw, reference["model"]) if reference else fit_model(distance, raw, anchor)
+        infinity_count = int(np.sum(~finite))
+        if args.fix_infinity and not infinity_count:
+            raise ValueError("--fix-infinity requires an INF row in the CSV.")
+        anchor = float(np.mean(raw[~finite])) if args.fix_infinity else None
+        model = fit_offset(distance, raw, reference) if reference else fit(distance, raw, anchor)
         predicted = model.predict(distance)
         if reference:
             loo = np.full(len(raw), np.nan)
             for index in np.flatnonzero(finite):
                 keep = np.arange(len(raw)) != index
                 if np.any(keep):
-                    loo[index] = float(fit_offset(distance[keep], raw[keep], reference["model"]).predict(distance[index]))
+                    loo[index] = float(fit_offset(distance[keep], raw[keep], reference).predict(distance[index]))
         else:
-            loo = finite_loo(distance, raw, anchor)
+            loo = finite_loo(distance, raw, anchor, fit)
         loo_unavailable = int(np.sum(~np.isfinite(loo[finite])))
+        forward, inverse = model.formula_lines()
         summary = {
             "source": {"filename": source.name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                        "distance_unit": "m", "raw_unit": "encoder count", "rows": len(points)},
-            "model": {"kind": "offset_reciprocal", **asdict(model),
-                      "forward": "RAW = raw_infinity + a_raw_m / (distance_m - b_m)",
-                      "inverse": "distance_m = b_m + a_raw_m / (RAW - raw_infinity)",
-                      "infinity_raw_count": int(np.sum(~finite)), "b_is_measured_focal_length": False},
+            "model": {**asdict(model), "forward": forward, "inverse": inverse,
+                      "infinity_raw_count": infinity_count,
+                      "infinity_strategy": "fixed" if model.infinity_anchored else "fitted" if infinity_count else "extrapolated",
+                      "b_is_measured_focal_length": False},
             "domain": {"minimum_distance_m": float(np.min(distance[finite])),
                        "maximum_measured_finite_distance_m": float(np.max(distance[finite])),
                        "maximum_distance_m": None, "infinity_is_measured": model.infinity_anchored},
@@ -373,10 +491,10 @@ def main() -> None:
             "all_rows_fit_metrics": metrics(raw, predicted),
             "finite_loo_metrics": metrics(raw[finite], loo[finite]) if loo_unavailable == 0 else None,
             "finite_loo_unavailable_count": loo_unavailable,
-            "loo_method": "Hold out finite rows; refit offset from remaining rows." if reference else "Hold out finite rows only; retain measured infinity anchor in training.",
+            "loo_method": "Hold out finite rows; refit offset from remaining rows." if reference else "Hold out finite rows only; keep all infinity rows.",
             "reference_model": {"filename": str(reference_path), "sha256": hashlib.sha256(reference_path.read_bytes()).hexdigest()} if reference else None,
             "fit_method": {"mode": "offset_only" if reference else "full", "objective": "unweighted squared RAW error",
-                           "b_bounds_m": None if reference else [0.0, 0.95 * float(np.min(distance[finite]))]},
+                           "b_bounds_m": None if reference or model.is_cubic else [0.0, 0.95 * float(np.min(distance[finite]))]},
             "curve_sampling": {"coordinate": "inverse distance 1/d", "points": args.points,
                                "integer_rounding": "numpy.rint, ties to even"},
             "versions": {"python": sys.version.split()[0], "numpy": np.__version__,
@@ -395,9 +513,7 @@ def main() -> None:
         write_report(output, stem, points, model, predicted, summary)
         (output / f"{stem}_model.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         formula = (f"设备序列号：{serial}\n来源：{source.name}\n" + (f"距离项参考：{reference_path.name}\n" if reference else "距离项：本设备完整拟合，作为参考形状时需跨设备验证\n") + "距离 d 单位：m；位置：RAW\n"
-                   f"RAW(d) = 整体偏差 + 距离相关项\n整体偏差 = {model.raw_infinity:.12g} RAW\n距离相关项 = ({model.a_raw_m:.12g}) / (d - ({model.b_m:.12g}))\n"
-                   f"RAW(d) = {model.raw_infinity:.12g} + ({model.a_raw_m:.12g}) / (d - ({model.b_m:.12g}))\n"
-                   f"d(RAW) = {model.b_m:.12g} + ({model.a_raw_m:.12g}) / (RAW - ({model.raw_infinity:.12g}))\n"
+                   f"{forward}\n{inverse}\n"
                    f"适用范围：d ≥ {summary['domain']['minimum_distance_m']:g} m；最远有限实测点 {summary['domain']['maximum_measured_finite_distance_m']:g} m\n"
                    "无穷远处 RAW = " + f"{model.raw_infinity:.12g}\n")
         (formula_output / f"{stem}_formula.txt").write_text(formula, encoding="utf-8")
@@ -405,7 +521,7 @@ def main() -> None:
         parser.error(str(error))
     result = summary["finite_fit_metrics"]
     print(f"Input: {source}\nRows: {len(points)} ({int(np.sum(finite))} finite, {int(np.sum(~finite))} infinity)")
-    print(f"RAW(d) = {model.raw_infinity:.9g} + ({model.a_raw_m:.12g}) / (d - ({model.b_m:.12g}))")
+    print(forward)
     print(f"Finite RMSE: {result['rmse_raw']:.3f} RAW; max absolute residual: {result['max_absolute_error_raw']:.3f} RAW")
     print(f"Results: {output}\nFormula: {formula_output / (stem + '_formula.txt')}")
 

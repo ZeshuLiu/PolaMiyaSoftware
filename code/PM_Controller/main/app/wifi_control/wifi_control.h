@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include "esp_err.h"
 
+/* app_main calls this once before starting UI or either radio. */
+esp_err_t wifi_control_init_aes(void);
+esp_err_t wifi_control_aes_status(void);
+
 /* UI task creates the shared network worker before Wi-Fi, pairing or web. */
 esp_err_t wifi_control_prepare(void);
 /* Wake the worker after a web-service state change. */

@@ -1,4 +1,5 @@
 #include "focus_position.h"
+#include "focus_distance.h"
 #include "settings.h"
 #include "esp_timer.h"
 
@@ -7,6 +8,11 @@ typedef enum {
     RESTORE_VERIFY, MOVING, STOP_SEND, STOP_VERIFY, SAVE, FAILED,
 } position_phase_t;
 
+#define CALIBRATION_STEP_RAW 250
+#define CALIBRATION_ENTRY_RAW 250
+/* The reference device was measured at this position at 1 m. */
+#define REFERENCE_NEAR_RAW 21500
+
 static struct {
     position_phase_t phase;
     focus_unit_command_t command;
@@ -14,6 +20,8 @@ static struct {
     int32_t saved_raw, desired, sent_target, stopped_raw;
     uint32_t control_sequence, status_sequence, last_status_ms, retry_ms;
     unsigned stopped_samples;
+    bool calibrating, calibration_exiting;
+    int32_t calibration_start_raw, calibration_previous_target, calibration_max_raw;
 } focus;
 
 static bool normal(const focus_unit_snapshot_t *s)
@@ -43,6 +51,10 @@ static void fail(void)
     focus.basis_valid = false;
     focus.pending = false;
     focus.homing = false;
+    if (focus.calibration_exiting) {
+        focus.calibrating = false;
+        focus.calibration_exiting = false;
+    }
 }
 
 static void send_control(focus_unit_command_t command, int32_t raw,
@@ -68,7 +80,7 @@ void focus_position_init(void)
     focus.phase = STARTUP;
 }
 
-esp_err_t focus_position_set_target(int32_t raw)
+static esp_err_t queue_target(int32_t raw)
 {
     if (raw < 0) return ESP_ERR_INVALID_ARG;
     if (!focus.basis_valid || focus.homing || focus.storage_error ||
@@ -81,15 +93,76 @@ esp_err_t focus_position_set_target(int32_t raw)
     return ESP_OK;
 }
 
+esp_err_t focus_position_set_target(int32_t raw)
+{
+    if (focus.calibrating) return ESP_ERR_INVALID_STATE;
+    return queue_target(raw);
+}
+
 bool focus_position_idle(void)
 {
-    return focus.phase == READY && !focus.pending && !focus.storage_error;
+    return focus.phase == READY && !focus.pending && !focus.storage_error && !focus.calibrating;
+}
+
+esp_err_t focus_position_calibration_begin(uint32_t now_ms)
+{
+    const focus_unit_snapshot_t s = focus_unit_snapshot(now_ms);
+    settings_status_t storage;
+    if (!focus_position_idle() || !focus.basis_valid || !focus.saved_valid ||
+        !stopped(&s) || s.position != focus.saved_raw ||
+        settings_get_status(&storage) != ESP_OK || !storage.writable) return ESP_ERR_INVALID_STATE;
+
+    focus_calibration_t cal;
+    int32_t max_raw;
+    if (focus_calibration_get(&cal) != ESP_OK ||
+        !focus_distance_to_raw_with_calibration(&cal, cal.min_distance_mm, false, &max_raw))
+        return ESP_ERR_INVALID_STATE;
+
+    focus.calibration_start_raw = s.position;
+    focus.calibration_previous_target = focus.desired;
+    if (max_raw < REFERENCE_NEAR_RAW) max_raw = REFERENCE_NEAR_RAW;
+    focus.calibration_max_raw = s.position > max_raw ? s.position : max_raw;
+    focus.desired = s.position;
+    focus.calibrating = true;
+    return queue_target(CALIBRATION_ENTRY_RAW);
+}
+
+esp_err_t focus_position_calibration_step(bool extend)
+{
+    if (!focus.calibrating || focus.calibration_exiting) return ESP_ERR_INVALID_STATE;
+    int64_t target = (int64_t)focus.desired + (extend ? CALIBRATION_STEP_RAW : -CALIBRATION_STEP_RAW);
+    if (target < 0) target = 0;
+    if (target > focus.calibration_max_raw) target = focus.calibration_max_raw;
+    return queue_target((int32_t)target);
+}
+
+void focus_position_calibration_end(void)
+{
+    if (!focus.calibrating || focus.calibration_exiting) return;
+    if (focus.phase == FAILED || (focus.phase == READY && focus.saved_valid)) {
+        focus.calibrating = false;
+        focus.pending = false;
+        focus.desired = focus.calibration_previous_target;
+        return;
+    }
+    focus.calibration_exiting = true;
+    focus.desired = focus.calibration_start_raw;
+    focus.pending = true;
+}
+
+bool focus_position_calibration_active(void) { return focus.calibrating; }
+
+bool focus_position_calibration_settled(const focus_unit_snapshot_t *s)
+{
+    const int32_t expected_raw = focus.saved_valid ? focus.saved_raw : focus.stopped_raw;
+    return focus.calibrating && !focus.calibration_exiting && focus.phase == READY &&
+           !focus.pending && stopped(s) && s->position == expected_raw;
 }
 
 bool focus_position_can_home(uint32_t now_ms)
 {
     const focus_unit_snapshot_t s = focus_unit_snapshot(now_ms);
-    return (focus.phase == READY || focus.phase == NEED_HOME || focus.phase == FAILED) &&
+    return !focus.calibrating && (focus.phase == READY || focus.phase == NEED_HOME || focus.phase == FAILED) &&
            s.valid && s.initialized && s.work_state != 2 && s.mode != 3 && !s.seek_zero;
 }
 
@@ -111,7 +184,7 @@ esp_err_t focus_position_home(uint32_t now_ms)
 
 void focus_position_process(uint32_t now_ms)
 {
-    focus_unit_set_active(focus.pending || (focus.phase != READY &&
+    focus_unit_set_active(focus.calibrating || focus.pending || (focus.phase != READY &&
                           focus.phase != NEED_HOME && focus.phase != FAILED));
     focus_unit_process(now_ms);
     const focus_unit_snapshot_t s = focus_unit_snapshot(now_ms);
@@ -151,10 +224,11 @@ void focus_position_process(uint32_t now_ms)
         return;
     }
 
+    const int32_t expected_raw = focus.saved_valid ? focus.saved_raw : focus.stopped_raw;
     if (focus.phase == READY && focus.pending) {
-        if (stopped(&s) && s.position == focus.saved_raw) {
+        if (stopped(&s) && s.position == expected_raw) {
             focus.command = FOCUS_UNIT_MOVE;
-            focus.phase = PREPARE;
+            focus.phase = focus.saved_valid ? PREPARE : SEND;
         } else {
             if (s.valid) fail();
             return;
@@ -220,12 +294,22 @@ void focus_position_process(uint32_t now_ms)
             focus.stopped_raw = s.position;
             focus.stopped_samples = 1;
             focus.phase = STOP_VERIFY;
+        } else if (focus.calibrating && !focus.calibration_exiting) {
+            /* Keep the persisted position invalid for the whole trial session. */
+            focus.phase = READY;
         } else {
             focus.stopped_samples = 2;
             focus.phase = SAVE;
             if (focus.storage_error && (uint32_t)(now_ms - focus.retry_ms) < 1000U) return;
             focus.retry_ms = now_ms;
             focus.storage_error = settings_save_focus(true, s.position) != ESP_OK;
+            if (focus.calibration_exiting) {
+                /* Physical return is complete. Let the normal SAVE phase retry
+                 * in the background if EEPROM is temporarily unavailable. */
+                focus.desired = focus.calibration_previous_target;
+                focus.calibrating = false;
+                focus.calibration_exiting = false;
+            }
             if (!focus.storage_error) {
                 focus.saved_valid = true;
                 focus.saved_raw = s.position;
@@ -235,7 +319,7 @@ void focus_position_process(uint32_t now_ms)
                 focus.phase = READY;
             }
         }
-    } else if (focus.phase == READY && (!stopped(&s) || s.position != focus.saved_raw)) {
+    } else if (focus.phase == READY && (!stopped(&s) || s.position != expected_raw)) {
         /* A reset or externally initiated motion invalidates this session. */
         fail();
     }
@@ -258,6 +342,7 @@ const char *focus_position_message(void)
         (focus.phase == WAIT_ACK && focus.command == FOCUS_UNIT_SET_CURRENT)) return "RESTORING...";
     if (focus.homing) return "HOMING...";
     if (!focus.basis_valid) return "INIT NEEDED";
+    if (focus.calibration_exiting) return "RETURNING...";
     if (focus.phase != READY) return "FOCUS BUSY";
     return "FOCUS READY";
 }

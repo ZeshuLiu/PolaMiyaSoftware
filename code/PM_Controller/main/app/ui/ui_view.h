@@ -8,7 +8,7 @@
 #include "power_monitor.h"
 #include "charge_status.h"
 
-enum { UI_HOME, UI_INFO, UI_SETUP, UI_EJECT, UI_PAGE_COUNT };
+enum { UI_HOME, UI_INFO, UI_SETUP, UI_EJECT, UI_FOCUS_CAL, UI_FOCUS_HISTORY, UI_PAGE_COUNT };
 /* EJECT is entered only by starting the motor, not by INFO/SETUP navigation. */
 enum { UI_NAV_PAGE_COUNT = UI_EJECT };
 /* HOME middle-key list order: SETTINGS -> FOCUS -> EJECT -> INFO -> SETTINGS. */
@@ -23,6 +23,19 @@ enum {
 /* Internal layout API. Caller holds lvgl_port_lock for every call. */
 void ui_view_create(lv_display_t *display);
 void ui_view_show(unsigned page);
+#define UI_FOCUS_HISTORY_CAPACITY 20U
+
+typedef struct {
+    sdm50_status_t status;
+    uint16_t distance_mm;
+    int32_t raw;
+} ui_focus_reading_t;
+
+void ui_view_focus_calibration(const sdm50_sample_t *sample, const focus_unit_snapshot_t *snapshot,
+                               const ui_focus_reading_t *last, unsigned confirmations,
+                               const char *status);
+void ui_view_focus_history(const ui_focus_reading_t *history, unsigned count, unsigned selected,
+                           bool returning);
 /* Update only the independent EJECT page, using actual motor current and elapsed time. */
 void ui_view_eject(uint64_t elapsed_ms, const power_sample_t *sample);
 void ui_view_power(const power_sample_t *sample, battery_status_t battery);

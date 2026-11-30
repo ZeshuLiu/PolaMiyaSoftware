@@ -1,6 +1,7 @@
 #include "ble_remote.h"
 
 #include "focus_position.h"
+#include "wifi_control.h"
 #include "wifi_pair.h"
 #include "esp_attr.h"
 #include "esp_bt.h"
@@ -435,6 +436,8 @@ done:
 esp_err_t ble_remote_start(void)
 {
     if (wifi_pair_active() || ble_remote_active()) return ESP_ERR_INVALID_STATE;
+    const esp_err_t aes_result = wifi_control_aes_status();
+    if (aes_result != ESP_OK) return aes_result;
     portENTER_CRITICAL(&lock);
     remote.active = true;
     remote.stop = false;

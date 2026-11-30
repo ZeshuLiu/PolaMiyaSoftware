@@ -45,12 +45,78 @@ static struct {
     int64_t motor_ramp_started_us;
 } ui;
 
+static struct {
+    ui_focus_reading_t last;
+    ui_focus_reading_t history[UI_FOCUS_HISTORY_CAPACITY];
+    unsigned count, selected, confirmations;
+    bool has_last, waiting, exit_history;
+    int64_t settled_us;
+} calibration;
+
+static void calibration_wait_for_reading(void)
+{
+    calibration.confirmations = 0;
+    calibration.waiting = true;
+    calibration.settled_us = 0;
+}
+
+static void calibration_capture(const sdm50_sample_t *sample, const focus_unit_snapshot_t *snapshot)
+{
+    if (!calibration.waiting) return;
+    if (!focus_position_calibration_settled(snapshot)) {
+        calibration.settled_us = 0;
+        return;
+    }
+    if (!calibration.settled_us) calibration.settled_us = esp_timer_get_time();
+    /* The last frame at the time of stopping may have been taken during motion. */
+    if (sample->timestamp_us < calibration.settled_us ||
+        (sample->status != SDM50_VALID && sample->status != SDM50_NO_TARGET &&
+         sample->status != SDM50_TOO_CLOSE)) return;
+
+    calibration.last = (ui_focus_reading_t){
+        .status = sample->status,
+        .distance_mm = sample->distance_mm,
+        .raw = snapshot->position,
+    };
+    calibration.has_last = true;
+    calibration.waiting = false;
+}
+
 static void handle_keys(hc165_key_events_t keys)
 {
     /* K3 (top): up/previous/increase. K1 (bottom): down/next/decrease.
      * K2 (middle) owns confirmation and execution. K4-6 are not connected. */
     if (ui.page == UI_SETUP) {
-        if (ui_settings_handle_keys(keys)) ui.page = UI_HOME;
+        const ui_settings_result_t result = ui_settings_handle_keys(keys);
+        if (result == UI_SETTINGS_HOME) ui.page = UI_HOME;
+        else if (result == UI_SETTINGS_CALIBRATE) {
+            calibration.count = 0;
+            calibration.selected = 0;
+            calibration.has_last = false;
+            calibration.exit_history = false;
+            calibration_wait_for_reading();
+            ui.page = UI_FOCUS_CAL;
+        }
+        return;
+    }
+    if (ui.page == UI_FOCUS_CAL || ui.page == UI_FOCUS_HISTORY) {
+        const bool up = (keys.short_press & HC165_KEY3) != 0;
+        const bool down = (keys.short_press & HC165_KEY1) != 0;
+        if (ui.page == UI_FOCUS_HISTORY) {
+            if (keys.long_press & HC165_KEY2) calibration.exit_history = true;
+            else if (up && !down && calibration.selected > 0) --calibration.selected;
+            else if (down && !up && calibration.selected + 1 < calibration.count) ++calibration.selected;
+        } else if (keys.long_press & HC165_KEY2) {
+            focus_position_calibration_end();
+            ui.page = UI_FOCUS_HISTORY;
+        } else if (up != down) {
+            calibration_wait_for_reading();
+            (void)focus_position_calibration_step(up);
+        } else if ((keys.short_press & HC165_KEY2) && calibration.has_last && !calibration.waiting &&
+                   calibration.confirmations < 3 && calibration.count < UI_FOCUS_HISTORY_CAPACITY) {
+            if (++calibration.confirmations == 3)
+                calibration.history[calibration.count++] = calibration.last;
+        }
         return;
     }
     /* HOME long-press on the bottom key retracts to the calibrated infinity
@@ -210,7 +276,10 @@ static void ui_task(void *argument)
         }
         const uint32_t focus_now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         focus_position_process(focus_now_ms);
+        if (ui.page == UI_FOCUS_HISTORY && calibration.exit_history && !focus_position_calibration_active())
+            ui.page = UI_SETUP;
         const focus_unit_snapshot_t focus_snapshot = focus_position_snapshot(focus_now_ms);
+        if (ui.page == UI_FOCUS_CAL) calibration_capture(&sample, &focus_snapshot);
         const focus_distance_t focus = focus_distance_get(&focus_snapshot);
         uint32_t position_mm = 0;
         bool position_infinity = false;
@@ -258,6 +327,17 @@ static void ui_task(void *argument)
         ui_view_info(&values, &status, settings_available);
         ui_view_focus_info(&focus, &focus_snapshot, position_valid, position_mm, position_infinity);
         if (ui.page == UI_SETUP) ui_settings_render();
+        if (ui.page == UI_FOCUS_CAL) {
+            const char *status = focus_position_message();
+            if (calibration.waiting && calibration.settled_us) status = "WAIT FOR DISTANCE";
+            else if (!calibration.waiting && calibration.count == UI_FOCUS_HISTORY_CAPACITY)
+                status = "HISTORY FULL";
+            ui_view_focus_calibration(&sample, &focus_snapshot, calibration.has_last ? &calibration.last : NULL,
+                                      calibration.confirmations, status);
+        } else if (ui.page == UI_FOCUS_HISTORY) {
+            ui_view_focus_history(calibration.history, calibration.count, calibration.selected,
+                                  focus_position_calibration_active());
+        }
         lvgl_port_unlock();
         /* Page changes are immediate; settle film usage after the motor stop ramp. */
         if (ui.eject_pending && !ui.motor_running &&

@@ -24,6 +24,9 @@ typedef enum {
     SETTINGS_CAL_INF_TOL = 12,
     SETTINGS_WIFI_ENABLED = 13,
     SETTINGS_BLE_REMOTE_ENABLED = 14,
+    SETTINGS_CAL_MODEL = 15,
+    SETTINGS_CAL_C2 = 16,
+    SETTINGS_CAL_C3 = 17,
 } settings_key_t;
 
 typedef struct {
@@ -38,6 +41,8 @@ typedef struct {
     uint64_t focus_valid;     /* 0 before motion; 1 only after confirmed STOP. */
     uint64_t wifi_enabled;    /* Saved user preference, 0 or 1. */
     uint64_t ble_remote_enabled; /* Saved BLE REMOTE preference, 0 or 1. */
+    uint64_t cal_model;
+    uint64_t cal_c2, cal_c3;  /* IEEE-754 binary64 bits. */
 } settings_values_t;
 
 typedef struct {
@@ -72,7 +77,7 @@ esp_err_t settings_consume_film(void);
 /* Atomically update and persist only the focus pair, under the parameter lock.
  * Motion is forbidden unless save_focus(false, ...) succeeds. */
 esp_err_t settings_save_focus(bool valid, int32_t raw);
-/* Group save persists first and publishes all five fields only on success. */
+/* Group save persists first and publishes the calibration only on success. */
 esp_err_t settings_get_calibration(focus_calibration_t *cal);
 esp_err_t settings_save_calibration(const focus_calibration_t *cal);
 /* Read the committed pair, never an uncommitted RAM value. */

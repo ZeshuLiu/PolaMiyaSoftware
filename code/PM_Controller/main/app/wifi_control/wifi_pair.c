@@ -9,17 +9,12 @@
 #include <stdatomic.h>
 #include "esp_event.h"
 #include "esp_log.h"
-#include "esp_intr_alloc.h"
-#include "esp_attr.h"
-#include "soc/interrupts.h"
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "sdkconfig.h"
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "esp_srp.h"
-#include "psa/crypto.h"
-#include "freertos/semphr.h"
 #include "protocomm_ble.h"
 #include "protocomm_security.h"
 #include "esp_wifi.h"
@@ -101,75 +96,6 @@ static void on_pair_transport(void *argument, esp_event_base_t base, int32_t id,
     }
 }
 
-/* PSA's first AES-GCM setup allocates the shared AES IRQ on the calling
- * core in IDF 6.1. Do it before BLE starts, on CPU1 where IRQ slots remain. */
-#if CONFIG_MBEDTLS_HARDWARE_AES && CONFIG_MBEDTLS_AES_USE_INTERRUPT && !CONFIG_FREERTOS_UNICORE
-static void IRAM_ATTR aes_irq_probe_isr(void *arg)
-{
-    (void)arg;
-}
-
-static bool aes_prepared;
-typedef struct { SemaphoreHandle_t done; psa_status_t status; esp_err_t irq; } aes_prepare_t;
-static void prepare_aes_on_cpu1(void *argument)
-{
-    aes_prepare_t *ctx = argument;
-    intr_handle_t probe = NULL;
-    ctx->irq = esp_intr_alloc(ETS_AES_INTR_SOURCE,
-                              esp_intr_level_to_flags(CONFIG_MBEDTLS_AES_INTERRUPT_LEVEL) | ESP_INTR_FLAG_INTRDISABLED,
-                              aes_irq_probe_isr, NULL, &probe);
-    if (ctx->irq == ESP_OK) ctx->irq = esp_intr_free(probe);
-    if (ctx->irq != ESP_OK) {
-        xSemaphoreGive(ctx->done);
-        vTaskDelete(NULL);
-        return;
-    }
-    const uint8_t key_bytes[16] = {0};
-    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
-    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
-    psa_aead_operation_t op = PSA_AEAD_OPERATION_INIT;
-    psa_status_t status = psa_crypto_init();
-    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
-    psa_set_key_bits(&attr, 128);
-    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
-    psa_set_key_algorithm(&attr, PSA_ALG_GCM);
-    if (status == PSA_SUCCESS) status = psa_import_key(&attr, key_bytes, sizeof(key_bytes), &key);
-    if (status == PSA_SUCCESS) status = psa_aead_encrypt_setup(&op, key, PSA_ALG_GCM);
-    (void)psa_aead_abort(&op);
-    if (!mbedtls_svc_key_id_is_null(key)) (void)psa_destroy_key(key);
-    psa_reset_key_attributes(&attr);
-    ctx->status = status;
-    xSemaphoreGive(ctx->done);
-    vTaskDelete(NULL);
-}
-
-static esp_err_t prepare_aes_interrupt(void)
-{
-    if (aes_prepared) return ESP_OK;
-    aes_prepare_t ctx = {.done = xSemaphoreCreateBinary(), .status = PSA_ERROR_GENERIC_ERROR};
-    if (!ctx.done) return ESP_ERR_NO_MEM;
-    if (xTaskCreatePinnedToCore(prepare_aes_on_cpu1, "aes_prepare", 4096, &ctx, 4, NULL, 1) != pdPASS) {
-        vSemaphoreDelete(ctx.done);
-        return ESP_ERR_NO_MEM;
-    }
-    xSemaphoreTake(ctx.done, portMAX_DELAY);
-    vSemaphoreDelete(ctx.done);
-    if (ctx.irq != ESP_OK) {
-        ESP_LOGE("wifi_pair", "AES IRQ preflight on CPU1 failed: %s", esp_err_to_name(ctx.irq));
-        return ctx.irq;
-    }
-    if (ctx.status != PSA_SUCCESS) {
-        ESP_LOGE("wifi_pair", "AES preparation failed: PSA %ld", (long)ctx.status);
-        return ESP_FAIL;
-    }
-    aes_prepared = true;
-    ESP_LOGI("wifi_pair", "AES-GCM prepared on CPU1");
-    return ESP_OK;
-}
-#else
-static esp_err_t prepare_aes_interrupt(void) { return ESP_OK; }
-#endif
-
 static void pair_task(void *arg)
 {
     (void)arg;
@@ -196,8 +122,6 @@ static void pair_task(void *arg)
     error = esp_read_mac(mac, ESP_MAC_WIFI_STA);
     if (error != ESP_OK) goto done;
     snprintf(service, sizeof(service), "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
-    error = prepare_aes_interrupt();
-    if (error != ESP_OK) goto done;
     ESP_LOGI("wifi_pair", "generating Security 2 verifier");
     error = esp_srp_gen_salt_verifier(PAIR_SECURITY_USERNAME, sizeof(PAIR_SECURITY_USERNAME) - 1,
                                        pin, 8, &salt, 16, &verifier, &verifier_len);

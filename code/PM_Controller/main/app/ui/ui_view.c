@@ -1,4 +1,5 @@
 #include "ui_view.h"
+#include "display.h"
 #include "ui_key_hints.h"
 #include "ui_home_assets.h"
 #include "ui_eject.h"
@@ -26,6 +27,7 @@
 #define SCALE_INFINITY_X    121
 #define DISTANCE_UNIT_WIDTH 14
 #define DISTANCE_UNIT_GAP   3
+#define FOCUS_HISTORY_ROWS  5U
 
 /* INFO-only compact fallback; HOME text must stay at least 14 px. */
 #define FONT_INFO_COMPACT   (&ui_font_info_compact)
@@ -62,6 +64,8 @@ static struct {
     lv_obj_t *focus_status;
     lv_obj_t *focus_position;
     lv_obj_t *storage;
+    lv_obj_t *cal_actual, *cal_distance, *cal_raw, *cal_status, *cal_last_distance, *cal_last_raw;
+    lv_obj_t *history_rows[FOCUS_HISTORY_ROWS], *history_footer;
     unsigned page;
     uint32_t focus_text_color;
     uint8_t focus_text_opacity;
@@ -272,6 +276,39 @@ static void create_film_strip(lv_obj_t *parent)
     view.film_remaining = -1;
 }
 
+static void create_calibration_page(lv_obj_t *screen)
+{
+    lv_obj_t *root = view.pages[UI_FOCUS_CAL] = rectangle(screen, 0, 0, 320, 172, COLOR_BG);
+    label_font(root, 14, 8, 190, "FOCUS CAL", COLOR_TEXT, &ui_font_menu_title);
+    rectangle(root, 14, 33, 292, 1, COLOR_GRID);
+    label_font(root, 14, 42, 96, "ACTUAL (m)", COLOR_ACTUAL, &ui_font_body_bold);
+    label_font(root, 116, 42, 96, "FOCUS (m)", COLOR_ACCENT, &ui_font_body_bold);
+    label_font(root, 218, 42, 88, "RAW", COLOR_TEXT, &ui_font_body_bold);
+    view.cal_actual = label_font(root, 14, 64, 96, "--", COLOR_ACTUAL, &ui_font_uptime);
+    view.cal_distance = label_font(root, 116, 64, 96, "--", COLOR_ACCENT, &ui_font_uptime);
+    view.cal_raw = label_font(root, 218, 64, 88, "--", COLOR_TEXT, &ui_font_uptime);
+    rectangle(root, 14, 92, 292, 1, COLOR_GRID);
+    label_font(root, 14, 96, 96, "LAST ACTUAL", COLOR_MUTED, &ui_font_body_bold);
+    view.cal_last_distance = label_font(root, 116, 96, 96, "--", COLOR_MUTED, &ui_font_body_bold);
+    view.cal_last_raw = label_font(root, 218, 96, 88, "--", COLOR_MUTED, &ui_font_body_bold);
+    view.cal_status = label_font(root, 14, 115, 292, "", COLOR_MUTED, &ui_font_body);
+    rectangle(root, 14, 133, 292, 1, COLOR_GRID);
+    label_font(root, 14, 134, 292, "UP +250   DOWN -250 RAW", COLOR_TEXT, &ui_font_body);
+    label_font(root, 14, 152, 292, "MID X3 LOG   HOLD MID HISTORY", COLOR_TEXT, &ui_font_body);
+}
+
+static void create_focus_history(lv_obj_t *screen)
+{
+    lv_obj_t *root = view.pages[UI_FOCUS_HISTORY] = rectangle(screen, 0, 0, 320, 172, COLOR_BG);
+    label_font(root, 14, 5, 292, "FOCUS HISTORY", COLOR_TEXT, &ui_font_menu_title);
+    label_font(root, 14, 29, 292, "NO.     ACTUAL (m)             RAW", COLOR_MUTED, &ui_font_body_bold);
+    rectangle(root, 14, 48, 292, 1, COLOR_GRID);
+    for (unsigned i = 0; i < FOCUS_HISTORY_ROWS; ++i)
+        view.history_rows[i] = label_font(root, 14, 49 + 18 * i, 292, "", COLOR_TEXT, &ui_font_body);
+    rectangle(root, 14, 142, 292, 1, COLOR_GRID);
+    view.history_footer = label_font(root, 14, 147, 292, "", COLOR_MUTED, &ui_font_body);
+}
+
 void ui_view_create(lv_display_t *display)
 {
     view.page = UI_PAGE_COUNT; /* First show must hide the other pages. */
@@ -342,12 +379,18 @@ void ui_view_create(lv_display_t *display)
 
     ui_key_hints_create(screen);
     ui_key_hints_home(UI_HOME_FUNC_FOCUS, false);
+    create_calibration_page(screen);
+    create_focus_history(screen);
     ui_view_show(UI_HOME);
 }
 
 void ui_view_show(unsigned page_index)
 {
     if (view.page == page_index) return;
+    const bool was_landscape = view.page == UI_FOCUS_CAL || view.page == UI_FOCUS_HISTORY;
+    const bool landscape = page_index == UI_FOCUS_CAL || page_index == UI_FOCUS_HISTORY;
+    if (was_landscape != landscape)
+        display_set_landscape(lv_obj_get_display(view.pages[UI_FOCUS_CAL]), landscape);
     view.page = page_index;
     for (unsigned i = 0; i < UI_PAGE_COUNT; ++i) {
         if (i == page_index) {
@@ -356,6 +399,97 @@ void ui_view_show(unsigned page_index)
             lv_obj_add_flag(view.pages[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
+}
+
+static void set_calibration_distance(lv_obj_t *label, uint32_t mm)
+{
+    if (mm >= 100000)
+        set_text_fmt(label, "%" PRIu32, mm / 1000U + (mm % 1000U >= 500U));
+    else
+        set_text_fmt(label, "%" PRIu32 ".%03" PRIu32, mm / 1000U, mm % 1000U);
+}
+
+static void format_actual(char *text, size_t size, sdm50_status_t status, uint16_t mm)
+{
+    if (status == SDM50_VALID)
+        snprintf(text, size, "%u.%03u", (unsigned)mm / 1000U, (unsigned)mm % 1000U);
+    else
+        snprintf(text, size, "%s", status == SDM50_TOO_CLOSE ? "NEAR" :
+                                    status == SDM50_NO_TARGET ? "NO TARGET" : "--");
+}
+
+static void set_calibration_color(lv_obj_t *label, uint32_t rgb)
+{
+    const lv_color_t color = lv_color_hex(rgb);
+    if (!lv_color_eq(lv_obj_get_style_text_color(label, 0), color))
+        lv_obj_set_style_text_color(label, color, 0);
+}
+
+void ui_view_focus_calibration(const sdm50_sample_t *sample, const focus_unit_snapshot_t *snapshot,
+                               const ui_focus_reading_t *last, unsigned confirmations,
+                               const char *status)
+{
+    const bool actual_valid = sample->status == SDM50_VALID;
+    const lv_font_t *actual_font = actual_valid ? &ui_font_uptime : &ui_font_body_bold;
+    if (lv_obj_get_style_text_font(view.cal_actual, 0) != actual_font)
+        lv_obj_set_style_text_font(view.cal_actual, actual_font, 0);
+    char actual[16];
+    format_actual(actual, sizeof(actual), sample->status, sample->distance_mm);
+    set_text(view.cal_actual, actual);
+
+    uint32_t mm;
+    bool infinity;
+    if (snapshot->valid && !snapshot->initialization_required &&
+        focus_distance_calibration_from_raw(snapshot->position, &mm, &infinity)) {
+        if (infinity) set_text(view.cal_distance, "INF");
+        else set_calibration_distance(view.cal_distance, mm);
+    } else set_text(view.cal_distance, "--");
+
+    const lv_font_t *raw_font = snapshot->valid &&
+        (snapshot->position > 9999999 || snapshot->position < -999999) ?
+        &ui_font_body_bold : &ui_font_uptime;
+    if (lv_obj_get_style_text_font(view.cal_raw, 0) != raw_font)
+        lv_obj_set_style_text_font(view.cal_raw, raw_font, 0);
+    if (snapshot->valid) set_text_fmt(view.cal_raw, "%" PRId32, snapshot->position);
+    else set_text(view.cal_raw, "--");
+    if (last) {
+        format_actual(actual, sizeof(actual), last->status, last->distance_mm);
+        set_text(view.cal_last_distance, actual);
+        set_text_fmt(view.cal_last_raw, "%" PRId32, last->raw);
+    } else {
+        set_text(view.cal_last_distance, "--");
+        set_text(view.cal_last_raw, "--");
+    }
+
+    static const uint32_t confirmation_colors[] = {COLOR_MUTED, COLOR_ACCENT, COLOR_ACTUAL, 0xf07d72};
+    const uint32_t color = confirmation_colors[confirmations];
+    set_calibration_color(view.cal_last_distance, color);
+    set_calibration_color(view.cal_last_raw, color);
+    set_calibration_color(view.cal_status, color);
+    if (confirmations == 3) set_text(view.cal_status, "RECORDED 3/3");
+    else if (confirmations) set_text_fmt(view.cal_status, "CONFIRM %u/3", confirmations);
+    else set_text(view.cal_status, status);
+}
+
+void ui_view_focus_history(const ui_focus_reading_t *history, unsigned count, unsigned selected,
+                           bool returning)
+{
+    const unsigned first = selected / FOCUS_HISTORY_ROWS * FOCUS_HISTORY_ROWS;
+    for (unsigned i = 0; i < FOCUS_HISTORY_ROWS; ++i) {
+        const unsigned index = first + i;
+        if (index < count) {
+            char actual[16];
+            format_actual(actual, sizeof(actual), history[index].status, history[index].distance_mm);
+            set_text_fmt(view.history_rows[i], "%02u      %-12s   %11" PRId32,
+                         index + 1, actual, history[index].raw);
+            set_calibration_color(view.history_rows[i], index == selected ? COLOR_ACCENT : COLOR_TEXT);
+        } else {
+            set_text(view.history_rows[i], !count && i == 0 ? "NO RECORDS" : "");
+            set_calibration_color(view.history_rows[i], COLOR_TEXT);
+        }
+    }
+    if (returning) set_text(view.history_footer, "RETURNING...   UP/DOWN");
+    else set_text_fmt(view.history_footer, "%u/%u   UP/DOWN   HOLD MID BACK", count, UI_FOCUS_HISTORY_CAPACITY);
 }
 
 void ui_view_key_hints(unsigned page_index, unsigned home_func,
