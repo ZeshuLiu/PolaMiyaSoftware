@@ -35,7 +35,7 @@
 #define COLOR_DIM        0x9d53U
 #define COLOR_TICK       0x532bU
 #define COLOR_AMBER      0xfdebU
-#define BACKLIGHT_START  20U
+#define BACKLIGHT_START  100U
 
 #define ACT_X            67U
 #define ACT_CENTER_X     85U
